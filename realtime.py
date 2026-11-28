@@ -1,16 +1,24 @@
 """Live Spanish -> English speech-to-speech interpreter using gpt-realtime-translate.
 
 Same audio setup as translator.py (Discord output -> BlackHole), but instead of
-transcribe -> translate -> speak per sentence, audio streams continuously to one
-model that streams English speech back while people are still talking.
+transcribe -> translate -> speak per sentence, audio streams to one model that
+streams English speech back while people are still talking.
+
+Audio is only sent while someone is talking, the connection closes after a
+minute of silence and reopens when talking resumes, dropped connections are
+retried, and the audio devices are reopened if your output device changes.
 """
 
 import argparse
 import base64
+import collections
+import ctypes
+import ctypes.util
 import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -29,11 +37,21 @@ API_RATE = 24000      # the API takes and returns 24 kHz PCM16 mono
 CHUNK_SEC = 0.2       # the API processes audio in 200 ms frames
 LINE_PAUSE_SEC = 1.2  # print a finished line after this long without new text
 
-# Estimated cost per minute of streamed audio, from OpenAI's pricing page (Nov 2026):
-# gpt-realtime-translate $0.034/min + gpt-4o-transcribe ~$0.006/min.
-PRICE_PER_MIN = 0.034 + 0.006
+SPEECH_RMS = 0.005        # a chunk louder than this (~ -46 dBFS) counts as talking
+PRE_ROLL_SEC = 0.6        # also send this much audio from just before talking starts
+TAIL_SEC = 1.5            # keep sending at least this long after talking stops...
+OUTPUT_SETTLE_SEC = 1.5   # ...and until the English has been quiet this long (last words finish)
+MAX_TAIL_SEC = 8.0        # but never more than this after talking stops
+IDLE_DISCONNECT_SEC = 60  # close the connection after this much silence
+STALE_BACKLOG_SEC = 5.0   # after an outage longer than this, drop the audio that piled up
+DUCK_GAIN = 0.4           # Spanish volume multiplier while English is playing
+
+# Estimated prices per minute of audio sent, from OpenAI's pricing page (Nov 2026).
+TRANSLATE_PRICE = 0.034    # gpt-realtime-translate
+TRANSCRIBE_PRICE = 0.006   # gpt-4o-transcribe, for the Spanish text
 USAGE_FILE = "usage.json"  # all-time total, kept between runs
 HEADER_ROWS = 3
+AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
 
 screen_lock = threading.Lock()  # header and transcript both write to the terminal
 
@@ -43,58 +61,120 @@ def say(text):
         print(text, flush=True)
 
 
-def fmt_usage(sec):
-    length = f"{sec / 60:.1f} min" if sec < 3600 else f"{sec / 3600:.2f} h"
-    return f"{length} · ~${sec / 60 * PRICE_PER_MIN:.2f}"
+def to_pcm16(x):
+    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
 
+
+# --- macOS default output device (to notice when you switch headphones) ---
+
+class _PropertyAddress(ctypes.Structure):
+    _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32),
+                ("element", ctypes.c_uint32)]
+
+
+_coreaudio = ctypes.CDLL(ctypes.util.find_library("CoreAudio"))
+
+
+def default_output_id():
+    """CoreAudio ID of the Mac's current default output device."""
+    four = lambda s: int.from_bytes(s.encode(), "big")
+    addr = _PropertyAddress(four("dOut"), four("glob"), 0)
+    dev, size = ctypes.c_uint32(0), ctypes.c_uint32(4)
+    _coreaudio.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None,
+                                          ctypes.byref(size), ctypes.byref(dev))
+    return dev.value
+
+
+_coregraphics = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+_coregraphics.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+_coregraphics.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+
+
+def seconds_since_input():
+    """Seconds since the last keyboard or mouse activity anywhere on the Mac."""
+    return _coregraphics.CGEventSourceSecondsSinceLastEventType(1, 0xFFFFFFFF)  # HID state, any event
+
+
+def notify(message):
+    """Show a macOS notification, so you see why the app stopped when you come back."""
+    subprocess.run(["osascript", "-e", f'display notification "{message}" with title '
+                    '"Discord translator" sound name "Funk"'], check=False)
+
+
+# --- terminal header ---
 
 class UsageHeader:
-    """Sticky header pinned to the top of the terminal: this session and all-time usage."""
+    """Sticky header pinned to the top of the terminal: usage, devices, and status."""
 
-    def __init__(self, subtitle):
-        self.subtitle = subtitle
+    def __init__(self, price_per_min, daily_limit):
+        self.price = price_per_min
+        self.daily_limit = daily_limit
         self.session_sec = 0.0
+        self.session_cost = 0.0
+        self.devices = ""
+        self.status = "Starting…"
+        self.warning = ""  # shown instead of the status when set
         try:
             with open(USAGE_FILE) as f:
-                self.saved_sec = float(json.load(f)["seconds"])
-        except (FileNotFoundError, KeyError, ValueError):
-            self.saved_sec = 0.0
+                saved = json.load(f)
+            self.saved_sec = float(saved["seconds"])
+            self.saved_cost = float(saved.get("dollars", self.saved_sec / 60 * 0.04))
+            self.days = {d: float(c) for d, c in saved.get("days", {}).items()}
+        except (FileNotFoundError, KeyError, ValueError, AttributeError):
+            self.saved_sec, self.saved_cost, self.days = 0.0, 0.0, {}
         self.tty = sys.stdout.isatty()
 
     def add(self, sec):
+        cost = sec / 60 * self.price
         self.session_sec += sec
+        self.session_cost += cost
+        day = datetime.now().strftime("%Y-%m-%d")  # resets at local midnight
+        self.days[day] = self.days.get(day, 0.0) + cost
+
+    def today_cost(self):
+        return self.days.get(datetime.now().strftime("%Y-%m-%d"), 0.0)
 
     def save(self):
+        recent = dict(sorted(self.days.items())[-31:])  # keep about a month of daily totals
         with open(USAGE_FILE, "w") as f:
-            json.dump({"seconds": self.saved_sec + self.session_sec}, f)
+            json.dump({"seconds": self.saved_sec + self.session_sec,
+                       "dollars": self.saved_cost + self.session_cost,
+                       "days": recent}, f)
+
+    @staticmethod
+    def fmt(sec, cost):
+        length = f"{sec / 60:.1f} min" if sec < 3600 else f"{sec / 3600:.2f} h"
+        return f"{length} sent · ~${cost:.2f}"
+
+    def summary(self):
+        return (f"Today: ~${self.today_cost():.2f} of ${self.daily_limit:.2f} limit   |   "
+                f"This session: {self.fmt(self.session_sec, self.session_cost)}   |   "
+                f"All time: {self.fmt(self.saved_sec + self.session_sec, self.saved_cost + self.session_cost)}")
 
     def start(self):
         if self.tty:
             rows = shutil.get_terminal_size().lines
             # Clear the screen and let only the rows below the header scroll.
             sys.stdout.write(f"\x1b[2J\x1b[{HEADER_ROWS + 1};{rows}r\x1b[{HEADER_ROWS + 1};1H")
-        else:
-            say(self.subtitle)
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
         ticks = 0
         while True:
             self.draw()
-            time.sleep(1)
+            time.sleep(0.5)
             ticks += 1
-            if ticks % 10 == 0:
+            if ticks % 20 == 0:
                 self.save()
 
     def draw(self):
         if not self.tty:
             return
         cols = shutil.get_terminal_size().columns
-        usage = (f" This session: {fmt_usage(self.session_sec)}   |   "
-                 f"All time: {fmt_usage(self.saved_sec + self.session_sec)}   (estimated)")
+        top = f" {self.summary()}   (estimated)"
         lines = [
-            "\x1b[7m" + usage[:cols].ljust(cols) + "\x1b[0m",  # inverted colors
-            (" " + self.subtitle)[:cols],
+            "\x1b[7m" + top[:cols].ljust(cols) + "\x1b[0m",  # inverted colors
+            f" {self.warning or self.status}   ·   {self.devices}   ·   Ctrl+C to stop"[:cols],
             "─" * cols,
         ]
         out = "\x1b7"  # save cursor position
@@ -105,23 +185,27 @@ class UsageHeader:
             sys.stdout.write(out)
             sys.stdout.flush()
 
+    def set_status(self, status):
+        if status != self.status:
+            self.status = status
+            if not self.tty:
+                say(f"  ({status})")
+
     def stop(self):
         self.save()
         if self.tty:
             rows = shutil.get_terminal_size().lines
             sys.stdout.write(f"\x1b[r\x1b[{rows};1H")  # restore normal scrolling
-        say(f"\nThis session: {fmt_usage(self.session_sec)}. "
-            f"All time: {fmt_usage(self.saved_sec + self.session_sec)} (estimated).")
+        say(f"\n{self.summary()} (estimated).")
 
 
-def to_pcm16(x):
-    return (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
-
+# --- transcript ---
 
 class Transcript:
     """Collects streamed text fragments and prints a line once it goes quiet."""
 
-    def __init__(self):
+    def __init__(self, show_spanish):
+        self.show_spanish = show_spanish
         self.es, self.en = "", ""
         self.last = 0.0
         self.lock = threading.Lock()
@@ -143,110 +227,291 @@ class Transcript:
         while True:
             time.sleep(0.2)
             with self.lock:
-                # Wait for the Spanish text too, so a line isn't split in two.
-                if not self.es or time.time() - self.last < LINE_PAUSE_SEC:
+                # With Spanish text on, wait for it too so a line isn't split in two.
+                ready = self.es if self.show_spanish else self.en
+                if not ready or time.time() - self.last < LINE_PAUSE_SEC:
                     continue
                 es, en = self.es.strip(), self.en.strip()
                 self.es, self.en = "", ""
             stamp = datetime.now().strftime("%H:%M:%S")
-            say(f"\n[{stamp}] ES  {es}\n           EN  {en}")
-            self.log.write(f"[{stamp}] ES: {es}\n[{stamp}] EN: {en}\n")
+            if self.show_spanish:
+                say(f"\n[{stamp}] ES  {es}\n           EN  {en}")
+                self.log.write(f"[{stamp}] ES: {es}\n")
+            else:
+                say(f"[{stamp}] EN  {en}")
+            self.log.write(f"[{stamp}] EN: {en}\n")
             self.log.flush()
 
+
+# --- the interpreter ---
 
 class RealtimeInterpreter:
     def __init__(self, args):
         self.client = openai.OpenAI()
-        self.original_volume = args.original_volume
+        self.args = args
+        self.show_spanish = not args.no_spanish_text
+        price = TRANSLATE_PRICE + (TRANSCRIBE_PRICE if self.show_spanish else 0)
+        self.header = UsageHeader(price, args.max_cost)
+        self.transcript = Transcript(self.show_spanish)
 
-        self.in_dev = find_device(args.input, "input")
-        self.out_dev = find_device(args.output, "output") if args.output else sd.default.device[1]
-        out_name = sd.query_devices(self.out_dev)["name"]
+        self.chunks = queue.Queue()  # 200 ms chunks of 24 kHz PCM16, from the input callback
+        self.english = Fifo()
+        self.duck = 1.0              # current Spanish volume multiplier (smoothed)
+
+        self.conn = None             # current translation connection, or None
+        self.last_english = 0.0      # when English audio last arrived
+        self.conn_lock = threading.Lock()
+        self.audio_lock = threading.Lock()
+        self.in_stream = self.out_stream = None
+
+    # --- audio devices ---
+
+    def open_audio(self):
+        """Find the devices and start the audio streams. Raises SystemExit with a reason."""
+        in_dev = find_device(self.args.input, "input")
+        out_dev = find_device(self.args.output, "output") if self.args.output else sd.default.device[1]
+        out_name = sd.query_devices(out_dev)["name"]
         if "blackhole" in out_name.lower():
             raise SystemExit("Your Mac's output is BlackHole. Set it to your headphones "
                              "(only Discord's output should be BlackHole), or pass --output.")
-
-        self.rate = int(sd.query_devices(self.in_dev)["default_samplerate"])
+        self.rate = int(sd.query_devices(in_dev)["default_samplerate"])
         self.original = Fifo(max_samples=int(self.rate * 0.25))
-        self.english = Fifo()
-        self.chunks = queue.Queue()  # 200 ms chunks of 24 kHz PCM16 to send
         self.pending = np.zeros(0, dtype=np.float32)
-        self.transcript = Transcript()
-        self.header = UsageHeader(f"Listening on {sd.query_devices(self.in_dev)['name']} → "
-                                  f"playing to {out_name}   ·   Ctrl+C to stop")
+        self.default_out = default_output_id()
+        self.last_in = self.last_out = time.time()
+
+        self.in_stream = sd.InputStream(device=in_dev, samplerate=self.rate, channels=2,
+                                        blocksize=int(self.rate * 0.02), latency="low",
+                                        callback=self.on_input)
+        self.out_stream = sd.OutputStream(device=out_dev, samplerate=self.rate, channels=2,
+                                          latency="low", callback=self.on_output)
+        self.in_stream.start()
+        self.out_stream.start()
+        self.header.devices = f"{sd.query_devices(in_dev)['name']} → {out_name}"
+
+    def close_audio(self):
+        for stream in (self.in_stream, self.out_stream):
+            if stream is not None:
+                try:
+                    stream.abort()
+                    stream.close()
+                except sd.PortAudioError:
+                    pass
+        self.in_stream = self.out_stream = None
+
+    def restart_audio(self, reason):
+        say(f"  ({reason} — reopening audio devices)")
+        with self.audio_lock:
+            self.close_audio()
+            # Re-scan devices so newly connected headphones are found.
+            sd._terminate()
+            sd._initialize()
+            try:
+                self.open_audio()
+                say(f"  (audio: {self.header.devices})")
+            except (SystemExit, sd.PortAudioError) as e:
+                say(f"  (couldn't open audio yet: {e} — retrying)")
+                self.close_audio()
+
+    def audio_watchdog(self):
+        """Reopen audio if the output device changed or a stream stopped delivering."""
+        while True:
+            time.sleep(1)
+            now = time.time()
+            if self.in_stream is None:
+                self.restart_audio("audio not running")
+            elif self.args.output is None and default_output_id() != self.default_out:
+                self.restart_audio("output device changed")
+            elif now - self.last_out > 2 or now - self.last_in > 2:
+                self.restart_audio("audio stream stalled")
 
     # --- audio callbacks (keep these fast) ---
 
     def on_input(self, indata, frames, t, status):
+        self.last_in = time.time()
         mono = indata.mean(axis=1)
         self.original.push(mono)
         self.pending = np.concatenate([self.pending, resample(mono, self.rate, API_RATE)])
         size = int(API_RATE * CHUNK_SEC)
         while len(self.pending) >= size:
-            self.chunks.put(to_pcm16(self.pending[:size]))
+            self.chunks.put(self.pending[:size].copy())
             self.pending = self.pending[size:]
 
     def on_output(self, outdata, frames, t, status):
-        mix = self.original.pull(frames) * self.original_volume + self.english.pull(frames)
+        self.last_out = time.time()
+        english = self.english.pull(frames)
+        # Smoothly lower the Spanish while English plays, so the English is clearer.
+        target = DUCK_GAIN if english.any() else 1.0
+        self.duck += (target - self.duck) * 0.2
+        mix = self.original.pull(frames) * self.args.original_volume * self.duck + english
         outdata[:] = np.clip(mix, -1, 1)[:, None]
 
     # --- connection ---
 
-    def send_loop(self, conn):
-        # Audio is sent continuously, silence included, as the API expects.
+    def connect(self):
+        conn = self.client.realtime.translations.connect(model=MODEL).__enter__()
+        audio_input = {"transcription": {"model": TRANSCRIBE_MODEL}} if self.show_spanish else {}
+        conn.session.update(session={"audio": {"input": audio_input, "output": {"language": "en"}}})
+        threading.Thread(target=self.receive_loop, args=(conn,), daemon=True).start()
+        return conn
+
+    def ensure_connected(self):
+        """Return a live connection, retrying with backoff until one opens."""
+        with self.conn_lock:
+            if self.conn is not None:
+                return self.conn
+        started, delay, attempt = time.time(), 1, 1
+        while True:
+            self.header.set_status("◌ Connecting…" if attempt == 1 else
+                                   f"⚠ Reconnecting (attempt {attempt})…")
+            try:
+                conn = self.connect()
+                break
+            except (openai.OpenAIError, OSError) as e:
+                say(f"  (couldn't connect: {e} — retrying in {delay}s)")
+                time.sleep(delay)
+                delay, attempt = min(delay * 2, 15), attempt + 1
+        with self.conn_lock:
+            self.conn = conn
+        if time.time() - started > STALE_BACKLOG_SEC:
+            # Long outage: skip the audio that piled up rather than translate it late.
+            while not self.chunks.empty():
+                self.chunks.get_nowait()
+        return conn
+
+    def drop_connection(self, conn, reason=None):
+        with self.conn_lock:
+            if self.conn is not conn:
+                return  # already replaced
+            self.conn = None
+        if reason:
+            say(f"  ({reason})")
+        # Close in the background: closing cleanly can hang on a dead connection.
+        threading.Thread(target=self._close_quietly, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _close_quietly(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def send_loop(self):
+        """Send audio only while someone is talking; disconnect after a long silence."""
+        pre_roll = collections.deque(maxlen=int(PRE_ROLL_SEC / CHUNK_SEC))
+        last_talk = time.time() - TAIL_SEC  # start paused, but not "idle for ages"
         while True:
             chunk = self.chunks.get()
-            conn.session.input_audio_buffer.append(audio=base64.b64encode(chunk).decode())
-            self.header.add(CHUNK_SEC)
+            now = time.time()
+            if np.sqrt(np.mean(chunk ** 2)) > SPEECH_RMS:
+                last_talk = now
+            quiet = now - last_talk
+            # The model only moves forward while it gets audio, so keep sending
+            # silence until it has finished speaking the English.
+            english_done = now - self.last_english > OUTPUT_SETTLE_SEC
+            if quiet > MAX_TAIL_SEC or (quiet > TAIL_SEC and english_done):
+                pre_roll.append(chunk)
+                if self.conn is not None and now - last_talk > IDLE_DISCONNECT_SEC:
+                    self.drop_connection(self.conn, "no one talking for a minute — disconnected to save money")
+                self.header.set_status("○ Paused: no one talking (nothing sent)"
+                                       if self.conn is not None else
+                                       "○ Idle: disconnected until someone talks")
+                continue
+            conn = self.ensure_connected()
+            to_send = list(pre_roll) + [chunk]
+            pre_roll.clear()
+            try:
+                for c in to_send:
+                    conn.session.input_audio_buffer.append(audio=base64.b64encode(to_pcm16(c)).decode())
+                    self.header.add(CHUNK_SEC)
+                self.header.set_status("● Translating")
+            except Exception as e:
+                self.drop_connection(conn, f"connection lost while sending: {e} — reconnecting")
 
     def receive_loop(self, conn):
-        for event in conn:
-            if event.type == "session.output_audio.delta":
-                pcm = np.frombuffer(base64.b64decode(event.delta), dtype=np.int16)
-                rate = event.sample_rate or API_RATE
-                self.english.push(resample(pcm.astype(np.float32) / 32768, rate, self.rate))
-            elif event.type == "session.output_transcript.delta":
-                self.transcript.add("en", event.delta)
-            elif event.type == "session.input_transcript.delta":
-                self.transcript.add("es", event.delta)
-            elif event.type == "error":
-                say(f"  [error] {event.error.message}")
-            elif event.type == "session.closed":
-                say("Session closed by server.")
-                return
+        try:
+            for event in conn:
+                if event.type == "session.output_audio.delta":
+                    pcm = np.frombuffer(base64.b64decode(event.delta), dtype=np.int16)
+                    if np.abs(pcm).max(initial=0) > 300:  # real speech, not silent padding
+                        self.last_english = time.time()
+                    rate = event.sample_rate or API_RATE
+                    self.english.push(resample(pcm.astype(np.float32) / 32768, rate, self.rate))
+                elif event.type == "session.output_transcript.delta":
+                    self.transcript.add("en", event.delta)
+                elif event.type == "session.input_transcript.delta":
+                    self.transcript.add("es", event.delta)
+                elif event.type == "error":
+                    say(f"  [error] {event.error.message}")
+                elif event.type == "session.closed":
+                    self.drop_connection(conn, "session ended by OpenAI — will reconnect when someone talks")
+                    return
+        except Exception as e:
+            self.drop_connection(conn, f"connection lost: {e} — will reconnect")
+
+    # --- safety: never keep paying when nobody is there ---
+
+    def safety_loop(self):
+        away_limit = self.args.away_minutes * 60
+        warned = False
+        while True:
+            time.sleep(2)
+            idle = seconds_since_input()
+            if idle >= away_limit:
+                self.shutdown(f"No keyboard or mouse activity for {self.args.away_minutes} min, "
+                              "so the translator stopped to avoid charges.")
+            elif idle >= away_limit - AWAY_WARNING_SEC:
+                left = int(away_limit - idle)
+                self.header.warning = f"⚠ Away? Move the mouse or press a key within {left}s or the app stops"
+                if not warned:
+                    warned = True
+                    say(f"  (no activity for a while — stopping in {left}s unless you move the mouse)\a")
+            else:
+                self.header.warning, warned = "", False
+            if self.header.today_cost() >= self.args.max_cost:
+                self.shutdown(f"Reached today's ${self.args.max_cost:.2f} spending limit, so the "
+                              "translator stopped. It resets at midnight.")
+
+    def shutdown(self, reason):
+        self.header.stop()
+        say(f"Stopped: {reason}")
+        notify(reason)
+        os._exit(0)  # exit now: closing the websocket cleanly can hang
 
     def run(self):
-        with self.client.realtime.translations.connect(model=MODEL) as conn:
-            conn.session.update(session={
-                "audio": {
-                    "input": {"transcription": {"model": TRANSCRIBE_MODEL}},
-                    "output": {"language": "en"},
-                },
-            })
-            threading.Thread(target=self.send_loop, args=(conn,), daemon=True).start()
-            threading.Thread(target=self.transcript.flush_loop, daemon=True).start()
-            with sd.InputStream(device=self.in_dev, samplerate=self.rate, channels=2,
-                                blocksize=int(self.rate * 0.02), callback=self.on_input), \
-                 sd.OutputStream(device=self.out_dev, samplerate=self.rate, channels=2,
-                                 callback=self.on_output):
-                self.header.start()
-                try:
-                    self.receive_loop(conn)
-                except KeyboardInterrupt:
-                    self.header.stop()
-                    say("Stopped.")
-                    os._exit(0)  # exit now: closing the websocket cleanly can hang
-                finally:
-                    self.header.stop()
+        if self.header.today_cost() >= self.args.max_cost:
+            raise SystemExit(f"Today's ${self.args.max_cost:.2f} spending limit is already used "
+                             f"(~${self.header.today_cost():.2f}). It resets at midnight, or start with "
+                             "a higher limit, e.g. --max-cost 3")
+        self.open_audio()          # fail fast at startup if devices are wrong
+        self.conn = self.connect()  # ...or if the API key or network is wrong
+        self.header.start()
+        for target in (self.send_loop, self.transcript.flush_loop, self.audio_watchdog,
+                       self.safety_loop):
+            threading.Thread(target=target, daemon=True).start()
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            self.header.stop()
+            say("Stopped.")
+            os._exit(0)  # exit now: closing the websocket cleanly can hang
 
 
 def main():
     load_dotenv()
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--input", default="BlackHole", help="device to record (default: BlackHole)")
-    p.add_argument("--output", help="device to play to (default: your Mac's current output)")
+    p.add_argument("--output", help="device to play to (default: your Mac's current output, "
+                                    "and follow it when it changes)")
     p.add_argument("--original-volume", type=float, default=0.25,
                    help="volume of the original Spanish, 0 to 1 (default: 0.25)")
+    p.add_argument("--no-spanish-text", action="store_true",
+                   help="don't show the Spanish text (saves ~15%%)")
+    p.add_argument("--away-minutes", type=float, default=20,
+                   help="stop after this long with no keyboard/mouse activity (default: 20)")
+    p.add_argument("--max-cost", type=float, default=2.00,
+                   help="daily spending limit in dollars, across all runs; resets at midnight (default: 2.00)")
     args = p.parse_args()
     try:
         RealtimeInterpreter(args).run()

@@ -32,9 +32,23 @@ uv run translator.py
 uv run realtime.py
 ```
 
-Streams audio continuously to `gpt-realtime-translate`, which speaks English while
-the person is still talking (about 1–2 s behind instead of 2–4 s after they pause).
-Same BlackHole setup. Check OpenAI pricing for `gpt-realtime-translate`: the app streams audio the whole time it runs, silence included.
+Streams audio to `gpt-realtime-translate`, which speaks English while the person is
+still talking (about 1–2 s behind instead of 2–4 s after they pause). Same BlackHole setup.
+
+- **Cost:** audio is only sent while someone is talking (plus a moment for the English to
+  finish), and the connection closes after 60 s of silence and reopens when talking resumes.
+  Estimated ~$0.04 per minute of talking; `--no-spanish-text` brings it to ~$0.034.
+  A header at the top of the terminal shows this session's and all-time usage.
+- **Reliability:** reconnects automatically if the network drops or OpenAI ends the session,
+  and reopens audio if you switch or reconnect headphones.
+- The Spanish gets quieter while the English plays.
+- **Safety stops:** the app quits by itself (with a macOS notification saying why) if your Mac
+  has no keyboard/mouse activity for 20 minutes (`--away-minutes`; it beeps and warns 2 minutes
+  before), or once today's estimated cost reaches $2.00 (`--max-cost`). The daily limit counts
+  every run that day and resets at midnight; once it's used up, the app won't start until
+  tomorrow. It never starts on its own; it only runs while you have it open.
+- For a hard limit even if something goes wrong, also set a monthly budget for your API key in
+  the OpenAI dashboard (Settings → Limits).
 
 Options: `--original-volume 0.25` (0 to mute the Spanish), `--voice coral`,
 `--output "AirPods"`, `--list-devices`.
