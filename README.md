@@ -69,7 +69,10 @@ uv run realtime.py --mode subtitles
   appears about 3–4 seconds after each sentence ends, rather than word by word.
 - **The subtitle window** stays on top of other windows, including full-screen games, and on
   every desktop/Space. Drag it anywhere with the mouse; `--subtitle-size 32` makes the text
-  bigger. The last line stays up until the next one replaces it.
+  bigger. Lines wait their turn in a queue: each stays up long enough to read (about 15
+  characters per second, at least 1.5 s), very long ones are split into pages, and if lines
+  pile up the wait gets shorter so it doesn't fall behind. The last line stays up until the
+  next one replaces it.
 - **Noise filter:** short noises that speech-to-text turns into other languages (Hindi, Yoruba,
   Japanese…) are dropped, so they never show up or cost a translation.
 - Keep Discord's **Output Volume at 100%** (User Settings → Voice & Video), so soft speakers

@@ -625,7 +625,7 @@ class SubtitleInterpreter(RealtimeInterpreter):
         speaker = self.speakers.who(started, ended) if self.speakers else None
         self.transcript.print_line(spanish, english, speaker)
         if self.subtitles:
-            self.subtitles.show(f"{speaker}: {english}" if speaker else english)
+            self.subtitles.show_line(english, speaker)
 
 
 def main():

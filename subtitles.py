@@ -1,16 +1,23 @@
 """Floating subtitle window: always on top, borderless, drag it anywhere with the mouse."""
 
+import math
 import queue
 import signal
+import time
 import tkinter as tk
 
-MAX_CHARS = 160      # show only the end of a long line, so the box stays small
+MAX_CHARS = 160      # live text: show only the end of a long line, so the box stays small
+PAGE_CHARS = 160     # queued lines longer than this are split into pages
+READ_CHARS_PER_SEC = 15  # keep each queued line up long enough to read at this speed...
+MIN_SHOW_SEC = 1.5       # ...and never shorter than this, even when catching up
 PLACEHOLDER = "Subtitles · drag to move"  # shown until the first line arrives
 
 
 class Subtitles:
     def __init__(self, font_size=26):
-        self.updates = queue.Queue()  # text from other threads; Tk itself is main-thread only
+        self.updates = queue.Queue()  # live text from other threads; Tk itself is main-thread only
+        self.lines = queue.Queue()    # finished lines waiting their turn
+        self.next_at = 0.0            # when the current queued line may be replaced
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)           # no title bar
@@ -59,8 +66,13 @@ class Subtitles:
         self.root.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
 
     def show(self, text):
-        """Set the subtitle text. Safe to call from any thread."""
+        """Replace the text right away (for live, word-by-word text). Safe from any thread."""
         self.updates.put(text)
+
+    def show_line(self, text, speaker=None):
+        """Queue a finished line; each one stays up long enough to read. Safe from any thread."""
+        for page in pages(text):
+            self.lines.put(f"{speaker}: {page}" if speaker else page)
 
     def _poll(self):
         text = None
@@ -70,6 +82,14 @@ class Subtitles:
             if len(text) > MAX_CHARS:
                 text = "…" + text[-MAX_CHARS:].split(" ", 1)[-1]
             self.label.config(text=text, fg="white")  # stays up until the next line
+        elif time.time() >= self.next_at and not self.lines.empty():
+            line = self.lines.get_nowait()
+            self.label.config(text=line, fg="white")  # stays up until the next line
+            read_sec = len(line) / READ_CHARS_PER_SEC
+            waiting = self.lines.qsize()
+            if waiting >= 2:
+                read_sec /= waiting  # falling behind: go faster so the delay doesn't grow
+            self.next_at = time.time() + max(MIN_SHOW_SEC, read_sec)
         self.root.after(50, self._poll)
 
     def run(self):
@@ -77,3 +97,17 @@ class Subtitles:
         signal.signal(signal.SIGINT, lambda *_: self.root.quit())
         self.root.after(50, self._poll)  # polling also lets Python notice Ctrl+C
         self.root.mainloop()
+
+
+def pages(text, size=PAGE_CHARS):
+    """Split text at spaces into about equal pages of at most `size` characters."""
+    words = text.split()
+    target = len(text) / max(1, math.ceil(len(text) / size))
+    out, current = [], ""
+    for word in words:
+        if current and len(current) + 1 + len(word) > target:
+            out.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    return out + [current] if current else out
