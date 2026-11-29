@@ -50,6 +50,18 @@ still talking (about 1–2 s behind instead of 2–4 s after they pause). Same B
 - For a hard limit even if something goes wrong, also set a monthly budget for your API key in
   the OpenAI dashboard (Settings → Limits).
 
+**Speech, subtitles, or both:** `--mode` picks how you get the English:
+- `--mode speech` (default): the English is spoken in your headphones.
+- `--mode subtitles`: the English shows in a floating window that stays on top of other
+  windows, with no English audio; the Spanish plays at full volume. This mode skips the
+  speech-to-speech model: each sentence goes to speech-to-text (`gpt-4o-transcribe`) and is
+  translated by `gpt-5.4-mini`, about ~$0.01 per minute of talking (~4x cheaper). A subtitle
+  appears about 3–4 seconds after each sentence ends, instead of word by word.
+- `--mode both`: spoken and shown.
+
+Drag the subtitle window anywhere with the mouse; `--subtitle-size 32` makes the text bigger.
+It stays visible over full-screen games and on every desktop/Space.
+
 Options: `--original-volume 0.25` (0 to mute the Spanish), `--voice coral`,
 `--output "AirPods"`, `--list-devices`.
 

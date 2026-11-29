@@ -29,7 +29,7 @@ import openai
 import sounddevice as sd
 from dotenv import load_dotenv
 
-from translator import Fifo, find_device, resample
+from translator import CONTEXT_LINES, SYSTEM_PROMPT, Fifo, find_device, resample, to_wav
 
 MODEL = "gpt-realtime-translate"
 TRANSCRIBE_MODEL = "gpt-4o-transcribe"  # only for showing the Spanish text
@@ -49,6 +49,14 @@ DUCK_GAIN = 0.4           # Spanish volume multiplier while English is playing
 # Estimated prices per minute of audio sent, from OpenAI's pricing page (Nov 2026).
 TRANSLATE_PRICE = 0.034    # gpt-realtime-translate
 TRANSCRIBE_PRICE = 0.006   # gpt-4o-transcribe, for the Spanish text
+# --mode subtitles: per sentence, speech-to-text then text translation; no audio is made.
+SUB_STT_MODEL = "gpt-4o-transcribe"
+SUB_TRANSLATE_MODEL = "gpt-5.4-mini"
+SUB_STT_PRICE = 0.006                             # per minute of audio sent
+SUB_TOKEN_PRICES = (0.75 / 1e6, 4.50 / 1e6)       # gpt-5.4-mini, per input / output token
+SENTENCE_END_SEC = 0.6   # this much quiet ends a sentence
+MAX_SENTENCE_SEC = 12.0  # cut long monologues so subtitles keep up
+MIN_SPEECH_SEC = 0.4     # ignore blips shorter than this
 USAGE_FILE = "usage.json"  # all-time total, kept between runs
 HEADER_ROWS = 3
 AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
@@ -125,8 +133,10 @@ class UsageHeader:
         self.tty = sys.stdout.isatty()
 
     def add(self, sec):
-        cost = sec / 60 * self.price
         self.session_sec += sec
+        self.add_cost(sec / 60 * self.price)
+
+    def add_cost(self, cost):
         self.session_cost += cost
         day = datetime.now().strftime("%Y-%m-%d")  # resets at local midnight
         self.days[day] = self.days.get(day, 0.0) + cost
@@ -204,8 +214,9 @@ class UsageHeader:
 class Transcript:
     """Collects streamed text fragments and prints a line once it goes quiet."""
 
-    def __init__(self, show_spanish):
+    def __init__(self, show_spanish, subtitles=None):
         self.show_spanish = show_spanish
+        self.subtitles = subtitles
         self.es, self.en = "", ""
         self.last = 0.0
         self.lock = threading.Lock()
@@ -221,6 +232,8 @@ class Transcript:
                 self.es += delta
             else:
                 self.en += delta
+                if self.subtitles:
+                    self.subtitles.show(self.en.strip())
             self.last = time.time()
 
     def flush_loop(self):
@@ -252,7 +265,11 @@ class RealtimeInterpreter:
         self.show_spanish = not args.no_spanish_text
         price = TRANSLATE_PRICE + (TRANSCRIBE_PRICE if self.show_spanish else 0)
         self.header = UsageHeader(price, args.max_cost)
-        self.transcript = Transcript(self.show_spanish)
+        self.subtitles = None
+        if args.mode in ("both", "subtitles"):
+            from subtitles import Subtitles
+            self.subtitles = Subtitles(args.subtitle_size)
+        self.transcript = Transcript(self.show_spanish, self.subtitles)
 
         self.chunks = queue.Queue()  # 200 ms chunks of 24 kHz PCM16, from the input callback
         self.english = Fifo()
@@ -436,7 +453,8 @@ class RealtimeInterpreter:
                     if np.abs(pcm).max(initial=0) > 300:  # real speech, not silent padding
                         self.last_english = time.time()
                     rate = event.sample_rate or API_RATE
-                    self.english.push(resample(pcm.astype(np.float32) / 32768, rate, self.rate))
+                    if self.args.mode != "subtitles":  # subtitles only: don't play the English
+                        self.english.push(resample(pcm.astype(np.float32) / 32768, rate, self.rate))
                 elif event.type == "session.output_transcript.delta":
                     self.transcript.add("en", event.delta)
                 elif event.type == "session.input_transcript.delta":
@@ -490,12 +508,92 @@ class RealtimeInterpreter:
                        self.safety_loop):
             threading.Thread(target=target, daemon=True).start()
         try:
-            while True:
-                time.sleep(1)
+            if self.subtitles:
+                self.subtitles.run()  # the window needs the main thread; returns on Ctrl+C
+            else:
+                while True:
+                    time.sleep(1)
         except KeyboardInterrupt:
-            self.header.stop()
-            say("Stopped.")
-            os._exit(0)  # exit now: closing the websocket cleanly can hang
+            pass
+        self.header.stop()
+        say("Stopped.")
+        os._exit(0)  # exit now: closing the websocket cleanly can hang
+
+
+class SubtitleInterpreter(RealtimeInterpreter):
+    """Subtitles only, without paying for English audio: each sentence goes to
+    speech-to-text, then the Spanish text is translated by a small text model."""
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.header.price = SUB_STT_PRICE
+        self.sentences = queue.Queue()
+        self.history = collections.deque(maxlen=CONTEXT_LINES)
+
+    def connect(self):
+        # No live connection in this mode; just fail fast if the API key or model is wrong.
+        self.client.models.retrieve(SUB_TRANSLATE_MODEL)
+        return None
+
+    def send_loop(self):
+        """Cut the audio into sentences at pauses; nothing is sent while no one talks."""
+        threading.Thread(target=self.work_loop, daemon=True).start()
+        pre_roll = collections.deque(maxlen=int(PRE_ROLL_SEC / CHUNK_SEC))
+        current, loud_sec, quiet_sec = [], 0.0, 0.0
+        while True:
+            chunk = self.chunks.get()
+            loud = np.sqrt(np.mean(chunk ** 2)) > SPEECH_RMS
+            if not current:
+                if not loud:
+                    pre_roll.append(chunk)
+                    self.header.set_status("○ Paused: no one talking (nothing sent)")
+                    continue
+                current, loud_sec, quiet_sec = list(pre_roll), 0.0, 0.0
+                self.header.set_status("● Listening")
+            current.append(chunk)
+            if loud:
+                loud_sec, quiet_sec = loud_sec + CHUNK_SEC, 0.0
+            else:
+                quiet_sec += CHUNK_SEC
+            if quiet_sec >= SENTENCE_END_SEC or len(current) * CHUNK_SEC >= MAX_SENTENCE_SEC:
+                if loud_sec >= MIN_SPEECH_SEC:
+                    self.sentences.put(np.concatenate(current))
+                current = []
+                pre_roll.clear()
+
+    def work_loop(self):
+        while True:
+            audio = self.sentences.get()
+            try:
+                self.handle(audio)
+            except openai.OpenAIError as e:
+                say(f"  [error] {type(e).__name__}: {e}")
+
+    def handle(self, audio):
+        self.header.add(len(audio) / API_RATE)
+        spanish = self.client.audio.transcriptions.create(
+            model=SUB_STT_MODEL, language="es",
+            file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"),
+        ).text.strip()
+        if not spanish:
+            return
+        context = "\n".join(f"- {es} => {en}" for es, en in self.history) or "(none)"
+        response = self.client.chat.completions.create(
+            model=SUB_TRANSLATE_MODEL,
+            reasoning_effort="none",
+            messages=[{"role": "system", "content": SYSTEM_PROMPT},
+                      {"role": "user", "content": f"Recent conversation:\n{context}\n\n"
+                                                  f"New line to translate:\n{spanish}"}],
+        )
+        price_in, price_out = SUB_TOKEN_PRICES
+        self.header.add_cost(response.usage.prompt_tokens * price_in
+                             + response.usage.completion_tokens * price_out)
+        english = (response.choices[0].message.content or "").strip()
+        if not english or english == "[skip]":
+            return
+        self.history.append((spanish, english))
+        self.transcript.add("es", spanish + " ")
+        self.transcript.add("en", english + " ")  # also updates the subtitle window
 
 
 def main():
@@ -504,17 +602,26 @@ def main():
     p.add_argument("--input", default="BlackHole", help="device to record (default: BlackHole)")
     p.add_argument("--output", help="device to play to (default: your Mac's current output, "
                                     "and follow it when it changes)")
-    p.add_argument("--original-volume", type=float, default=0.25,
-                   help="volume of the original Spanish, 0 to 1 (default: 0.25)")
+    p.add_argument("--original-volume", type=float,
+                   help="volume of the original Spanish, 0 to 1 "
+                        "(default: 0.25, or 1 with --mode subtitles)")
     p.add_argument("--no-spanish-text", action="store_true",
                    help="don't show the Spanish text (saves ~15%%)")
     p.add_argument("--away-minutes", type=float, default=20,
                    help="stop after this long with no keyboard/mouse activity (default: 20)")
     p.add_argument("--max-cost", type=float, default=2.00,
                    help="daily spending limit in dollars, across all runs; resets at midnight (default: 2.00)")
+    p.add_argument("--mode", choices=["speech", "subtitles", "both"], default="speech",
+                   help="speech: speak the English (default); subtitles: show the English in a "
+                        "floating window you can drag anywhere, no English audio, ~4x cheaper "
+                        "but appears after each sentence; both: speak and show")
+    p.add_argument("--subtitle-size", type=int, default=26, help="subtitle font size (default: 26)")
     args = p.parse_args()
+    if args.original_volume is None:
+        args.original_volume = 1.0 if args.mode == "subtitles" else 0.25
     try:
-        RealtimeInterpreter(args).run()
+        interpreter = SubtitleInterpreter if args.mode == "subtitles" else RealtimeInterpreter
+        interpreter(args).run()
     except KeyboardInterrupt:
         print("Stopped.")
 

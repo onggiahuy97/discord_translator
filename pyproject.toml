@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.5",
     "openai[realtime]>=3.60.0",
+    "pyobjc-framework-cocoa>=13.1",
     "python-dotenv>=1.2.4",
     "sounddevice>=0.5.6",
 ]
