@@ -17,6 +17,7 @@ import ctypes.util
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,8 @@ SUB_TOKEN_PRICES = (0.75 / 1e6, 4.50 / 1e6)       # gpt-5.4-mini, per input / ou
 SENTENCE_END_SEC = 0.6   # this much quiet ends a sentence
 MAX_SENTENCE_SEC = 12.0  # cut long monologues so subtitles keep up
 MIN_SPEECH_SEC = 0.4     # ignore blips shorter than this
+SPANISH_LETTERS = set("abcdefghijklmnopqrstuvwxyzáéíóúüñ")
+MAX_FOREIGN_SHARE = 1 / 3  # skip a line if more of its words than this aren't Spanish-looking
 USAGE_FILE = "usage.json"  # all-time total, kept between runs
 HEADER_ROWS = 3
 AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
@@ -520,6 +523,19 @@ class RealtimeInterpreter:
         os._exit(0)  # exit now: closing the websocket cleanly can hang
 
 
+def spanish_only(text):
+    """Drop words written with letters Spanish doesn't use (speech-to-text sometimes turns
+    noise into Hindi, Yoruba, Japanese, ...). Returns "" if the line is mostly such words."""
+    words = re.findall(r"[^\W\d_]+", text)
+    foreign = [w for w in words if not set(w.lower()) <= SPANISH_LETTERS]
+    if not words or len(foreign) > len(words) * MAX_FOREIGN_SHARE:
+        return ""
+    if foreign:
+        text = re.sub(r"[^\W\d_]+", lambda m: "" if m.group() in foreign else m.group(), text)
+        text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
 class SubtitleInterpreter(RealtimeInterpreter):
     """Subtitles only, without paying for English audio: each sentence goes to
     speech-to-text, then the Spanish text is translated by a small text model."""
@@ -575,8 +591,9 @@ class SubtitleInterpreter(RealtimeInterpreter):
             model=SUB_STT_MODEL, language="es",
             file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"),
         ).text.strip()
+        spanish = spanish_only(spanish)
         if not spanish:
-            return
+            return  # nothing Spanish-looking: don't show it or pay to translate it
         context = "\n".join(f"- {es} => {en}" for es, en in self.history) or "(none)"
         response = self.client.chat.completions.create(
             model=SUB_TRANSLATE_MODEL,
