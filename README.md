@@ -59,6 +59,13 @@ still talking (about 1–2 s behind instead of 2–4 s after they pause). Same B
   appears about 3–4 seconds after each sentence ends, instead of word by word.
 - `--mode both`: spoken and shown.
 
+**Speaker names (subtitles mode):** to label each line with who said it, create a Discord app
+once: go to https://discord.com/developers/applications → New Application → OAuth2, and copy
+the Client ID and Client Secret into `.env` as `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET`.
+On the next run, Discord shows an Authorize popup; after that it remembers you
+(`discord_token.json`). Lines are labeled with whoever Discord says was talking during them;
+if two people talk at once, the one who talked most wins.
+
 Drag the subtitle window anywhere with the mouse; `--subtitle-size 32` makes the text bigger.
 It stays visible over full-screen games and on every desktop/Space.
 

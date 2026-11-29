@@ -249,14 +249,20 @@ class Transcript:
                     continue
                 es, en = self.es.strip(), self.en.strip()
                 self.es, self.en = "", ""
-            stamp = datetime.now().strftime("%H:%M:%S")
-            if self.show_spanish:
-                say(f"\n[{stamp}] ES  {es}\n           EN  {en}")
-                self.log.write(f"[{stamp}] ES: {es}\n")
-            else:
-                say(f"[{stamp}] EN  {en}")
-            self.log.write(f"[{stamp}] EN: {en}\n")
-            self.log.flush()
+            self.print_line(es, en)
+
+    def print_line(self, es, en, speaker=None):
+        """Print and log one finished line, labeled with the speaker's name when known."""
+        stamp = datetime.now().strftime("%H:%M:%S")
+        first, second = (speaker, " " * len(speaker)) if speaker else ("ES", "EN")
+        who = f"{speaker} " if speaker else ""
+        if self.show_spanish:
+            say(f"\n[{stamp}] {first}  {es}\n           {second}  {en}")
+            self.log.write(f"[{stamp}] {who}ES: {es}\n")
+        else:
+            say(f"[{stamp}] {speaker or 'EN'}  {en}")
+        self.log.write(f"[{stamp}] {who}EN: {en}\n")
+        self.log.flush()
 
 
 # --- the interpreter ---
@@ -545,6 +551,12 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.header.price = SUB_STT_PRICE
         self.sentences = queue.Queue()
         self.history = collections.deque(maxlen=CONTEXT_LINES)
+        self.speakers = None
+        if os.environ.get("DISCORD_CLIENT_ID") and os.environ.get("DISCORD_CLIENT_SECRET"):
+            from discord_speakers import DiscordSpeakers
+            self.speakers = DiscordSpeakers(os.environ["DISCORD_CLIENT_ID"],
+                                            os.environ["DISCORD_CLIENT_SECRET"], log=say)
+            self.speakers.start()
 
     def connect(self):
         # No live connection in this mode; just fail fast if the API key or model is wrong.
@@ -565,6 +577,7 @@ class SubtitleInterpreter(RealtimeInterpreter):
                     self.header.set_status("○ Paused: no one talking (nothing sent)")
                     continue
                 current, loud_sec, quiet_sec = list(pre_roll), 0.0, 0.0
+                started = time.time() - len(pre_roll) * CHUNK_SEC
                 self.header.set_status("● Listening")
             current.append(chunk)
             if loud:
@@ -573,19 +586,19 @@ class SubtitleInterpreter(RealtimeInterpreter):
                 quiet_sec += CHUNK_SEC
             if quiet_sec >= SENTENCE_END_SEC or len(current) * CHUNK_SEC >= MAX_SENTENCE_SEC:
                 if loud_sec >= MIN_SPEECH_SEC:
-                    self.sentences.put(np.concatenate(current))
+                    self.sentences.put((np.concatenate(current), started, time.time() - quiet_sec))
                 current = []
                 pre_roll.clear()
 
     def work_loop(self):
         while True:
-            audio = self.sentences.get()
+            audio, started, ended = self.sentences.get()
             try:
-                self.handle(audio)
+                self.handle(audio, started, ended)
             except openai.OpenAIError as e:
                 say(f"  [error] {type(e).__name__}: {e}")
 
-    def handle(self, audio):
+    def handle(self, audio, started, ended):
         self.header.add(len(audio) / API_RATE)
         spanish = self.client.audio.transcriptions.create(
             model=SUB_STT_MODEL, language="es",
@@ -609,8 +622,10 @@ class SubtitleInterpreter(RealtimeInterpreter):
         if not english or english == "[skip]":
             return
         self.history.append((spanish, english))
-        self.transcript.add("es", spanish + " ")
-        self.transcript.add("en", english + " ")  # also updates the subtitle window
+        speaker = self.speakers.who(started, ended) if self.speakers else None
+        self.transcript.print_line(spanish, english, speaker)
+        if self.subtitles:
+            self.subtitles.show(f"{speaker}: {english}" if speaker else english)
 
 
 def main():
