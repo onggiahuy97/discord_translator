@@ -2,18 +2,15 @@
 
 import queue
 import signal
-import time
 import tkinter as tk
 
 MAX_CHARS = 160      # show only the end of a long line, so the box stays small
-IDLE_SEC = 8.0       # after this long with no new text, show the placeholder again
-PLACEHOLDER = "Subtitles · drag to move"
+PLACEHOLDER = "Subtitles · drag to move"  # shown until the first line arrives
 
 
 class Subtitles:
     def __init__(self, font_size=26):
         self.updates = queue.Queue()  # text from other threads; Tk itself is main-thread only
-        self.last_text = 0.0
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)           # no title bar
@@ -72,11 +69,7 @@ class Subtitles:
         if text:
             if len(text) > MAX_CHARS:
                 text = "…" + text[-MAX_CHARS:].split(" ", 1)[-1]
-            self.label.config(text=text, fg="white")
-            self.last_text = time.time()
-        elif self.last_text and time.time() - self.last_text > IDLE_SEC:
-            self.label.config(text=PLACEHOLDER, fg="gray60")
-            self.last_text = 0.0
+            self.label.config(text=text, fg="white")  # stays up until the next line
         self.root.after(50, self._poll)
 
     def run(self):
