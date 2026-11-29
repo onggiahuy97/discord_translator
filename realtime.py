@@ -254,13 +254,13 @@ class Transcript:
     def print_line(self, es, en, speaker=None):
         """Print and log one finished line, labeled with the speaker's name when known."""
         stamp = datetime.now().strftime("%H:%M:%S")
-        first, second = (speaker, " " * len(speaker)) if speaker else ("ES", "EN")
+        lines = ([f"ES  {es}"] if self.show_spanish else []) + [f"EN  {en}"]
+        # The name gets its own line so ES/EN always line up, however long the name is.
+        head = [f"[{stamp}] {speaker}"] if speaker else [f"[{stamp}] {lines.pop(0)}"]
+        say(("\n" if self.show_spanish else "") + "\n".join(head + [" " * 11 + l for l in lines]))
         who = f"{speaker} " if speaker else ""
         if self.show_spanish:
-            say(f"\n[{stamp}] {first}  {es}\n           {second}  {en}")
             self.log.write(f"[{stamp}] {who}ES: {es}\n")
-        else:
-            say(f"[{stamp}] {speaker or 'EN'}  {en}")
         self.log.write(f"[{stamp}] {who}EN: {en}\n")
         self.log.flush()
 
