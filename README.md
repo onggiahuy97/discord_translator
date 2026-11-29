@@ -68,8 +68,8 @@ uv run realtime.py --mode subtitles
   to speech-to-text (`gpt-4o-transcribe`) and is translated by `gpt-5.4-mini`. A subtitle
   appears about 3–4 seconds after each sentence ends, rather than word by word.
 - **The subtitle window** stays on top of other windows, including full-screen games, and on
-  every desktop/Space. Drag it anywhere with the mouse; `--subtitle-size 32` makes the text
-  bigger. Lines wait their turn in a queue: each stays up long enough to read (about 15
+  every desktop/Space. Drag it anywhere with the mouse; it opens there again next time
+  (saved in `subtitles.json`). `--subtitle-size 32` makes the text bigger. Lines wait their turn in a queue: each stays up long enough to read (about 15
   characters per second, at least 1.5 s), very long ones are split into pages, and if lines
   pile up the wait gets shorter so it doesn't fall behind. The last line stays up until the
   next one replaces it.

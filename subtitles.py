@@ -1,5 +1,6 @@
 """Floating subtitle window: always on top, borderless, drag it anywhere with the mouse."""
 
+import json
 import math
 import queue
 import signal
@@ -11,6 +12,7 @@ PAGE_CHARS = 160     # queued lines longer than this are split into pages
 READ_CHARS_PER_SEC = 15  # keep each queued line up long enough to read at this speed...
 MIN_SHOW_SEC = 1.5       # ...and never shorter than this, even when catching up
 PLACEHOLDER = "Subtitles · drag to move"  # shown until the first line arrives
+POSITION_FILE = "subtitles.json"          # where you last dragged the window
 
 
 class Subtitles:
@@ -31,17 +33,23 @@ class Subtitles:
                               justify="center", padx=20, pady=12)
         self.label.pack(fill="both", expand=True)
 
-        # Start near the bottom center of the screen.
+        # Start near the bottom center of the screen...
         x = (self.root.winfo_screenwidth() - width) // 2
         y = int(self.root.winfo_screenheight() * 0.78)
         self.root.geometry(f"{width}x{font_size * 3}+{x}+{y}")
         self.root.update_idletasks()
         self.root.geometry("")  # then let the height follow the text
         self._float_over_fullscreen()
+        # ...or where you left it last time. Moved once the window is up: macOS keeps a
+        # window that is still being created on the main display.
+        saved = load_position()
+        if saved:
+            self.root.after(100, lambda: self.root.geometry(f"+{saved[0]}+{saved[1]}"))
 
         for widget in (self.root, self.label):
             widget.bind("<Button-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag)
+            widget.bind("<ButtonRelease-1>", self._save_position)
 
     @staticmethod
     def _float_over_fullscreen():
@@ -64,6 +72,10 @@ class Subtitles:
     def _drag(self, event):
         dx, dy = self.drag_from
         self.root.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+
+    def _save_position(self, event=None):
+        with open(POSITION_FILE, "w") as f:
+            json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
 
     def show(self, text):
         """Replace the text right away (for live, word-by-word text). Safe from any thread."""
@@ -111,3 +123,27 @@ def pages(text, size=PAGE_CHARS):
         else:
             current = f"{current} {word}".strip()
     return out + [current] if current else out
+
+
+def load_position():
+    """The saved window position, or None if there isn't one or its monitor is gone."""
+    try:
+        with open(POSITION_FILE) as f:
+            saved = json.load(f)
+        x, y = int(saved["x"]), int(saved["y"])
+    except (FileNotFoundError, KeyError, ValueError, TypeError):
+        return None
+    return (x, y) if on_a_screen(x, y) else None
+
+
+def on_a_screen(x, y):
+    """Whether a window at x, y (Tk coordinates: top-left of the main display) is visible."""
+    import AppKit
+    screens = AppKit.NSScreen.screens()
+    main_height = screens[0].frame().size.height
+    for screen in screens:
+        f = screen.frame()  # macOS measures from the bottom-left; convert to top-left
+        left, top = f.origin.x, main_height - f.origin.y - f.size.height
+        if left <= x + 20 < left + f.size.width and top <= y + 20 < top + f.size.height:
+            return True
+    return False

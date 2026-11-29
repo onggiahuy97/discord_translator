@@ -183,3 +183,4 @@ flowchart LR
 | `usage.json` | Cost so far, per day and all time (for the header and the daily limit) |
 | `transcript.txt` | Every translated line, appended |
 | `discord_token.json` | Saved Discord login (not in git) |
+| `subtitles.json` | Where you last dragged the subtitle window (not in git) |
