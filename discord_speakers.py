@@ -1,4 +1,6 @@
 """Who is talking in your Discord voice channel, from the Discord app's local RPC API.
+It also keeps Discord's output on BlackHole while the translator runs, and sets it back to
+Default (your headphones) when the translator stops.
 
 Needs a Discord application of your own (discord.com/developers): put its Client ID and
 Client Secret in .env as DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET. The first run shows an
@@ -17,15 +19,22 @@ import urllib.request
 import uuid
 
 TOKEN_FILE = "discord_token.json"
-SCOPES = ["rpc", "rpc.voice.read"]
+SCOPES = ["rpc", "rpc.voice.read", "rpc.voice.write"]
+DEFAULT_OUTPUT = "default"  # Discord's "Default" output: follows your Mac's output (headphones)
 REDIRECT_URI = "http://localhost"  # must also be listed under OAuth2 → Redirects in your app
 HANDSHAKE, FRAME = 0, 1
 KEEP_SEC = 120  # forget who spoke longer ago than this
 
 
 class DiscordSpeakers:
-    def __init__(self, client_id, client_secret, log=print):
+    def __init__(self, client_id, client_secret, log=print, route_audio=False):
         self.client_id, self.client_secret, self.log = client_id, client_secret, log
+        self.route_audio = route_audio  # keep Discord's output on BlackHole while running
+        self.connected = False
+        self.stopping = False
+        self.restore_nonce = None
+        self.restored = threading.Event()
+        self.send_lock = threading.Lock()  # the main thread sends too, when restoring
         self.names = {}       # user id -> name shown in the call
         self.talking = {}     # user id -> when they started talking
         self.spoke = []       # (user id, start, end) of finished stretches of talking
@@ -54,6 +63,19 @@ class DiscordSpeakers:
         user = max(overlap, key=overlap.get)
         return self.names.get(user, "?")
 
+    def restore_output(self, timeout=2.0):
+        """Set Discord's output back to Default (your headphones). Call when quitting."""
+        if not (self.route_audio and self.connected):
+            return
+        self.stopping = True  # don't move it back to BlackHole any more
+        try:
+            self.restore_nonce = self._send_command("SET_VOICE_SETTINGS",
+                                                    {"output": {"device_id": DEFAULT_OUTPUT}})
+        except OSError:
+            return
+        if self.restored.wait(timeout):
+            self.log("  (Discord output set back to Default)")
+
     # --- connection ---
 
     def _run(self):
@@ -68,6 +90,7 @@ class DiscordSpeakers:
                     warned = True
             else:
                 warned = False
+            self.connected = False
             with self.lock:
                 self.talking.clear()
             time.sleep(10)
@@ -90,13 +113,19 @@ class DiscordSpeakers:
     def _session(self):
         auth = self._command("AUTHENTICATE", {"access_token": self._token()})
         self.me = auth["user"]["id"]
+        self.connected = True
         self.log("  (speaker names: connected to Discord)")
+        if self.route_audio:
+            self._subscribe("VOICE_SETTINGS_UPDATE")
+            self._route(self._command("GET_VOICE_SETTINGS", {}))
         self._subscribe("VOICE_CHANNEL_SELECT")
         self._watch(self._command("GET_SELECTED_VOICE_CHANNEL", {}))
         while True:
             msg = self._recv()
             evt, data = msg.get("evt"), msg.get("data") or {}
             if msg.get("cmd") != "DISPATCH":
+                if msg.get("nonce") == self.restore_nonce:
+                    self.restored.set()
                 if evt == "ERROR":
                     self.log(f"  (speaker names: {msg['cmd']} failed: {data.get('message')})")
                 elif msg.get("cmd") == "GET_SELECTED_VOICE_CHANNEL":
@@ -116,6 +145,22 @@ class DiscordSpeakers:
                     self.spoke = [s for s in self.spoke if s[2] > now - KEEP_SEC]
             elif evt == "VOICE_CHANNEL_SELECT":
                 self._send_command("GET_SELECTED_VOICE_CHANNEL", {})  # you switched channels
+            elif evt == "VOICE_SETTINGS_UPDATE" and self.route_audio:
+                self._route(data)  # e.g. Discord jumped to headphones you just connected
+
+    def _route(self, settings):
+        """Point Discord's output at BlackHole if it isn't already."""
+        output = settings.get("output") or {}
+        devices = {d["id"]: d["name"] for d in output.get("available_devices", [])}
+        blackhole = next((i for i, name in devices.items() if "blackhole" in name.lower()), None)
+        if self.stopping or not output.get("device_id") or output["device_id"] == blackhole:
+            return
+        if blackhole is None:
+            self.log("  (Discord doesn't list BlackHole as an output device — is it installed?)")
+            return
+        self._send_command("SET_VOICE_SETTINGS", {"output": {"device_id": blackhole}})
+        was = devices.get(output["device_id"], output["device_id"])
+        self.log(f"  (Discord output: {was} → BlackHole 2ch)")
 
     def _watch(self, channel):
         """Learn everyone's names in your voice channel and listen for who's talking."""
@@ -135,12 +180,14 @@ class DiscordSpeakers:
         try:
             with open(TOKEN_FILE) as f:
                 saved = json.load(f)
+            if set(SCOPES) - set(saved["scope"].split()):
+                raise KeyError("scope")  # saved login is missing a newer permission: ask again
             if saved["expires_at"] > time.time() + 60:
                 return saved["access_token"]
             return self._exchange(grant_type="refresh_token", refresh_token=saved["refresh_token"])
         except (FileNotFoundError, KeyError, ValueError, RuntimeError):
             pass
-        self.log("  (speaker names: click Authorize in the Discord popup)")
+        self.log("  (Discord: click Authorize in the Discord popup)")
         code = self._command("AUTHORIZE", {"client_id": self.client_id, "scopes": SCOPES})["code"]
         return self._exchange(grant_type="authorization_code", code=code, redirect_uri=REDIRECT_URI)
 
@@ -157,6 +204,7 @@ class DiscordSpeakers:
             raise RuntimeError(f"token request failed: {e.code} {e.read().decode()[:200]}")
         with open(TOKEN_FILE, "w") as f:
             json.dump({"access_token": token["access_token"], "refresh_token": token["refresh_token"],
+                       "scope": token.get("scope", ""),
                        "expires_at": time.time() + token["expires_in"]}, f)
         return token["access_token"]
 
@@ -164,7 +212,8 @@ class DiscordSpeakers:
 
     def _send(self, op, payload):
         body = json.dumps(payload).encode()
-        self.sock.sendall(struct.pack("<II", op, len(body)) + body)
+        with self.send_lock:
+            self.sock.sendall(struct.pack("<II", op, len(body)) + body)
 
     def _recv(self):
         op, length = struct.unpack("<II", self._read(8))

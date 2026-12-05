@@ -16,7 +16,10 @@ OpenAI translation (gpt-5.5) → OpenAI text-to-speech → your headphones.
 2. **API key:** `cp .env.example .env` and add your OpenAI key
    (https://platform.openai.com/api-keys).
 3. **Discord:** User Settings → Voice & Video → **Output Device = BlackHole 2ch**.
-   Leave your Mac's normal sound output on your headphones.
+   Leave your Mac's normal sound output on your headphones. (If you set up the Discord app
+   keys below, the translator does this for you: it switches Discord to BlackHole when it
+   starts and back to Default when it stops.) Keep Discord's **Input Device** on a mic, never
+   BlackHole.
 
 Use headphones: if the English plays through speakers, your mic picks it up and others in the call hear it.
 
@@ -74,13 +77,25 @@ uv run realtime.py --mode subtitles
   pile up the wait gets shorter so it doesn't fall behind. The last line stays up until the
   next one replaces it.
 - **Noise filter:** short noises that speech-to-text turns into other languages (Hindi, Yoruba,
-  Japanese…) are dropped, so they never show up or cost a translation.
+  Japanese…) are dropped, so they never show up or cost a translation. So are lines that are
+  clear without a subtitle, made only of words like sí, no, okay, vale, hola, gracias, hmm, or
+  laughter ("Okay, sí", "No, no, no", "jajaja"); edit `OBVIOUS_WORDS` in `realtime.py` to
+  change the list. Lines already in English are skipped too: clear English is caught before
+  translating (no cost), and if the translation comes back unchanged it isn't shown. Spanglish
+  ("Oye bro, that was crazy") is still translated.
 - Keep Discord's **Output Volume at 100%** (User Settings → Voice & Video), so soft speakers
   are loud enough to be picked up. Turn your Mac's volume down instead if it's too loud.
 
-### Speaker names (subtitles mode)
+### Discord link: automatic output switching and speaker names
 
-Each line can be labeled with who said it, using the Discord app's local API:
+With a Discord app's keys in `.env`, the translator talks to the Discord app's local API to:
+
+- **Switch Discord's output for you** (every mode): BlackHole when the translator starts, and
+  back to Default (your headphones) when it stops, including the away/cost safety stops. If
+  Discord jumps to newly connected headphones while it runs, it's moved back to BlackHole. It
+  takes about 20 seconds after starting to connect to Discord. If the app is killed without a
+  chance to clean up, set Discord's output back by hand.
+- **Label each line with who said it** (subtitles mode):
 
 ```
 [14:57:28] Makarov
@@ -99,11 +114,13 @@ The subtitle window shows `Makarov: Almost, bro…`. One-time setup:
    DISCORD_CLIENT_SECRET=...
    ```
 4. Run `uv run realtime.py --mode subtitles` and click **Authorize** in the Discord popup.
-   The login is saved in `discord_token.json`, so it's only asked once.
+   The login is saved in `discord_token.json`, so it's only asked again if the app needs a new
+   permission.
 
 Each sentence is labeled with whoever Discord says was talking during it; if two people talk
 at once, the one who talked most wins. It follows you when you switch voice channels. Without
-the keys, or if Discord isn't open, subtitles work as usual, just without names.
+the keys, or if Discord isn't open, everything works as usual, just without names or
+automatic switching.
 
 Options: `--original-volume 0.25` (0 to mute the Spanish), `--voice coral`,
 `--output "AirPods"`, `--list-devices`.

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime
 
 import numpy as np
@@ -60,6 +61,21 @@ MAX_SENTENCE_SEC = 12.0  # cut long monologues so subtitles keep up
 MIN_SPEECH_SEC = 0.4     # ignore blips shorter than this
 SPANISH_LETTERS = set("abcdefghijklmnopqrstuvwxyzáéíóúüñ")
 MAX_FOREIGN_SHARE = 1 / 3  # skip a line if more of its words than this aren't Spanish-looking
+# Lines made only of these words are clear without a subtitle (accents are ignored).
+OBVIOUS_WORDS = {"si", "no", "ok", "okay", "oki", "oke", "vale", "hola", "gracias", "adios",
+                 "bye", "yes", "yeah", "sure", "ah", "eh", "oh", "uh", "um", "aja", "mhm"}
+# Common words that tell English from Spanish (words both languages use, like "no", are left out).
+ENGLISH_WORDS = {"the", "you", "i", "i'm", "it", "it's", "is", "are", "was", "were", "and", "to",
+                 "of", "that", "that's", "this", "what", "did", "do", "don't", "my", "we", "they",
+                 "be", "have", "going", "gonna", "just", "right", "can", "get", "with", "for",
+                 "on", "in", "at", "not", "but", "your", "how", "why", "like", "guys", "dude",
+                 "there", "here", "will", "would", "about", "know", "think", "really"}
+SPANISH_WORDS = {"el", "la", "los", "las", "que", "de", "del", "y", "es", "un", "una", "por",
+                 "con", "para", "lo", "le", "se", "te", "mi", "tu", "pero", "como", "mas", "muy",
+                 "ya", "esta", "estoy", "eso", "esto", "ese", "aqui", "porque", "cuando", "donde",
+                 "nada", "todo", "bien", "vamos", "voy", "va", "wey", "guey", "pues", "oye",
+                 "mira", "hay", "son", "soy", "tengo", "tienes", "quiero", "puedo", "se", "al"}
+OBVIOUS_SOUNDS = re.compile(r"(ja|je|ji|ha|he)+|m+|h+m+|a+h+|o+h+|e+h+")  # laughs, hmm, ahh
 USAGE_FILE = "usage.json"  # all-time total, kept between runs
 HEADER_ROWS = 3
 AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
@@ -279,6 +295,14 @@ class RealtimeInterpreter:
             from subtitles import Subtitles
             self.subtitles = Subtitles(args.subtitle_size)
         self.transcript = Transcript(self.show_spanish, self.subtitles)
+        # Optional Discord link: keeps Discord's output on BlackHole while running, and
+        # gives speaker names in subtitles mode.
+        self.speakers = None
+        if os.environ.get("DISCORD_CLIENT_ID") and os.environ.get("DISCORD_CLIENT_SECRET"):
+            from discord_speakers import DiscordSpeakers
+            self.speakers = DiscordSpeakers(os.environ["DISCORD_CLIENT_ID"],
+                                            os.environ["DISCORD_CLIENT_SECRET"], log=say,
+                                            route_audio=True)
 
         self.chunks = queue.Queue()  # 200 ms chunks of 24 kHz PCM16, from the input callback
         self.english = Fifo()
@@ -309,7 +333,9 @@ class RealtimeInterpreter:
         self.in_stream = sd.InputStream(device=in_dev, samplerate=self.rate, channels=2,
                                         blocksize=int(self.rate * 0.02), latency="low",
                                         callback=self.on_input)
-        self.out_stream = sd.OutputStream(device=out_dev, samplerate=self.rate, channels=2,
+        # Bluetooth headphones in headset (call) mode have only one output channel.
+        out_channels = min(2, sd.query_devices(out_dev)["max_output_channels"])
+        self.out_stream = sd.OutputStream(device=out_dev, samplerate=self.rate, channels=out_channels,
                                           latency="low", callback=self.on_output)
         self.in_stream.start()
         self.out_stream.start()
@@ -502,6 +528,8 @@ class RealtimeInterpreter:
     def shutdown(self, reason):
         self.header.stop()
         say(f"Stopped: {reason}")
+        if self.speakers:
+            self.speakers.restore_output()
         notify(reason)
         os._exit(0)  # exit now: closing the websocket cleanly can hang
 
@@ -513,6 +541,8 @@ class RealtimeInterpreter:
         self.open_audio()          # fail fast at startup if devices are wrong
         self.conn = self.connect()  # ...or if the API key or network is wrong
         self.header.start()
+        if self.speakers:
+            self.speakers.start()  # only now, so a failed start never leaves Discord on BlackHole
         for target in (self.send_loop, self.transcript.flush_loop, self.audio_watchdog,
                        self.safety_loop):
             threading.Thread(target=target, daemon=True).start()
@@ -526,7 +556,30 @@ class RealtimeInterpreter:
             pass
         self.header.stop()
         say("Stopped.")
+        if self.speakers:
+            self.speakers.restore_output()
         os._exit(0)  # exit now: closing the websocket cleanly can hang
+
+
+def plain_words(text):
+    """Lowercase words without accents (sí -> si), keeping apostrophes (I'm)."""
+    plain = unicodedata.normalize("NFD", text.lower().replace("’", "'"))
+    plain = "".join(c for c in plain if not unicodedata.combining(c))
+    return re.findall(r"[a-z]+(?:'[a-z]+)?", plain)
+
+
+def is_obvious(text):
+    """True for lines like "Okay, sí", "No, no" or "jajaja" that need no subtitle."""
+    words = plain_words(text)
+    return bool(words) and all(w in OBVIOUS_WORDS or OBVIOUS_SOUNDS.fullmatch(w) for w in words)
+
+
+def is_english(text):
+    """True when the line is clearly English already (mixed Spanglish still gets translated)."""
+    words = plain_words(text)
+    english = sum(w in ENGLISH_WORDS for w in words)
+    spanish = sum(w in SPANISH_WORDS for w in words)
+    return english >= 2 and english > 2 * spanish
 
 
 def spanish_only(text):
@@ -551,12 +604,6 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.header.price = SUB_STT_PRICE
         self.sentences = queue.Queue()
         self.history = collections.deque(maxlen=CONTEXT_LINES)
-        self.speakers = None
-        if os.environ.get("DISCORD_CLIENT_ID") and os.environ.get("DISCORD_CLIENT_SECRET"):
-            from discord_speakers import DiscordSpeakers
-            self.speakers = DiscordSpeakers(os.environ["DISCORD_CLIENT_ID"],
-                                            os.environ["DISCORD_CLIENT_SECRET"], log=say)
-            self.speakers.start()
 
     def connect(self):
         # No live connection in this mode; just fail fast if the API key or model is wrong.
@@ -605,8 +652,8 @@ class SubtitleInterpreter(RealtimeInterpreter):
             file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"),
         ).text.strip()
         spanish = spanish_only(spanish)
-        if not spanish:
-            return  # nothing Spanish-looking: don't show it or pay to translate it
+        if not spanish or is_obvious(spanish) or is_english(spanish):
+            return  # noise, or clear without a subtitle: don't show it or pay to translate it
         context = "\n".join(f"- {es} => {en}" for es, en in self.history) or "(none)"
         response = self.client.chat.completions.create(
             model=SUB_TRANSLATE_MODEL,
@@ -619,8 +666,8 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.header.add_cost(response.usage.prompt_tokens * price_in
                              + response.usage.completion_tokens * price_out)
         english = (response.choices[0].message.content or "").strip()
-        if not english or english == "[skip]":
-            return
+        if not english or english == "[skip]" or plain_words(english) == plain_words(spanish):
+            return  # nothing to translate, or it was already English (or just a name)
         self.history.append((spanish, english))
         speaker = self.speakers.who(started, ended) if self.speakers else None
         self.transcript.print_line(spanish, english, speaker)

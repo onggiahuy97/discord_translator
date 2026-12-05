@@ -40,8 +40,8 @@ flowchart TB
 
     gate -->|"yes, --mode subtitles"| cut["Collect a sentence<br/>(ends after 0.6 s pause)"]
     cut --> stt["gpt-4o-transcribe<br/>→ Spanish text"]
-    stt --> filt{"Looks like<br/>Spanish?"}
-    filt -->|"no (noise)"| drop["Drop it"]
+    stt --> filt{"Spanish, not English,<br/>not just sí / no / okay / jaja?"}
+    filt -->|"no"| drop["Drop it"]
     filt -->|"yes"| tr["gpt-5.4-mini<br/>→ English text"]
     tr --> name["Add speaker name<br/>(from Discord)"]
     name --> sub2["Subtitle + terminal line"]
@@ -102,9 +102,9 @@ sequenceDiagram
     Send->>Work: sentence audio + start/end time
     Work->>STT: sentence WAV
     STT-->>Work: Spanish text
-    Note over Work: drop if not Spanish-looking
+    Note over Work: drop if not Spanish-looking, already English,<br/>or only "sí / no / okay / jaja"
     Work->>LLM: Spanish + last 8 lines for context
-    LLM-->>Work: English (or [skip])
+    LLM-->>Work: English (or [skip]; dropped if unchanged)
     Work->>DS: who(start, end)?
     DS-->>Work: "Makarov"
     Work->>UI: Makarov / ES / EN
@@ -124,7 +124,12 @@ How the Discord connection works (`discord_speakers.py`):
    refresh it.
 3. Ask for your current voice channel (names of everyone in it) and subscribe to speaking
    events there. If you switch channels or someone new talks, it asks again.
-4. If Discord closes or restarts, it retries every 10 s; subtitles keep working without names.
+4. **Output switching** (every mode): read Discord's voice settings and set its output to
+   BlackHole; subscribe to `VOICE_SETTINGS_UPDATE` and set it back if Discord changes it (for
+   example when new headphones connect). When the translator quits (Ctrl+C or a safety stop),
+   set the output to Discord's `default` device, which follows your Mac's output.
+5. If Discord closes or restarts, it retries every 10 s; the translator keeps working without
+   names or switching.
 
 ## 5. What runs at the same time
 
@@ -177,7 +182,7 @@ flowchart LR
 |---|---|
 | `realtime.py` | The app: audio, modes, OpenAI calls, terminal header, safety stops |
 | `subtitles.py` | The draggable, always-on-top subtitle window (Tk + a little macOS AppKit so it shows over full-screen games) |
-| `discord_speakers.py` | Discord local RPC client: names and who is speaking |
+| `discord_speakers.py` | Discord local RPC client: names, who is speaking, and switching Discord's output to/from BlackHole |
 | `translator.py` | Older one-sentence-at-a-time voice interpreter; `realtime.py` reuses its helpers (`Fifo`, `resample`, `to_wav`, the translation prompt) |
 | `.env` | Your OpenAI key and Discord app keys (not in git) |
 | `usage.json` | Cost so far, per day and all time (for the header and the daily limit) |
