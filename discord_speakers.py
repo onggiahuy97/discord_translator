@@ -9,6 +9,7 @@ Client Secret in .env as DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET. The first ru
 
 import json
 import os
+import re
 import socket
 import struct
 import threading
@@ -62,6 +63,16 @@ class DiscordSpeakers:
             return None
         user = max(overlap, key=overlap.get)
         return self.names.get(user, "?")
+
+    def talking_now(self):
+        """User ids of the people talking right now (not you)."""
+        with self.lock:
+            return {u for u in self.talking if u != self.me}
+
+    def channel_names(self):
+        """Names of the people in your voice channel, as plain words for speech-to-text."""
+        cleaned = (re.sub(r"[^\w ]|_", " ", name).strip() for name in list(self.names.values()))
+        return sorted({" ".join(n.split()) for n in cleaned if len(n) >= 2})
 
     def restore_output(self, timeout=2.0):
         """Set Discord's output back to Default (your headphones). Call when quitting."""

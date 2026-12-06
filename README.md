@@ -83,6 +83,14 @@ uv run realtime.py --mode subtitles
   change the list. Lines already in English are skipped too: clear English is caught before
   translating (no cost), and if the translation comes back unchanged it isn't shown. Spanglish
   ("Oye bro, that was crazy") is still translated.
+- **Saved for review:** each run keeps every sentence's audio and what happened to it in
+  `sessions/<date_time>/` (`clips/0001.wav`… and `log.jsonl`: speaker, what speech-to-text
+  heard, the English, or why it was skipped). About 170 MB per hour of talking; delete old
+  folders whenever you like, or run with `--no-save`. These are recordings of your friends,
+  so keep them to yourself.
+- **Accuracy helpers:** speech-to-text gets a hint list of the names in your voice channel,
+  game words and Mexican slang (edit `STT_HINT` in `realtime.py` for your group), and the
+  translator sees who said each recent line, so replies like "yo tampoco" come out right.
 - Keep Discord's **Output Volume at 100%** (User Settings → Voice & Video), so soft speakers
   are loud enough to be picked up. Turn your Mac's volume down instead if it's too loud.
 
@@ -118,7 +126,8 @@ The subtitle window shows `Makarov: Almost, bro…`. One-time setup:
    permission.
 
 Each sentence is labeled with whoever Discord says was talking during it; if two people talk
-at once, the one who talked most wins. It follows you when you switch voice channels. Without
+at once, the one who talked most wins. When one person stops and another starts without a
+pause, the sentence is cut right there, so two people's words don't end up in one line. It follows you when you switch voice channels. Without
 the keys, or if Discord isn't open, everything works as usual, just without names or
 automatic switching.
 

@@ -57,6 +57,10 @@ SUB_TRANSLATE_MODEL = "gpt-5.4-mini"
 SUB_STT_PRICE = 0.006                             # per minute of audio sent
 SUB_TOKEN_PRICES = (0.75 / 1e6, 4.50 / 1e6)       # gpt-5.4-mini, per input / output token
 SENTENCE_END_SEC = 0.6   # this much quiet ends a sentence
+# Tells speech-to-text what to expect; names in your voice channel are added to it.
+STT_HINT = ("Amigos mexicanos platicando en Discord mientras juegan World of Warcraft. "
+            "Palabras: güey, wey, no mames, chido, pinche, cabrón, órale, neta, chale, ahorita, "
+            "tanque, healer, dps, raid, mazmorra, boss, pull, wipe, loot, mítica, nivel.")
 MAX_SENTENCE_SEC = 12.0  # cut long monologues so subtitles keep up
 MIN_SPEECH_SEC = 0.4     # ignore blips shorter than this
 SPANISH_LETTERS = set("abcdefghijklmnopqrstuvwxyzáéíóúüñ")
@@ -76,6 +80,7 @@ SPANISH_WORDS = {"el", "la", "los", "las", "que", "de", "del", "y", "es", "un", 
                  "nada", "todo", "bien", "vamos", "voy", "va", "wey", "guey", "pues", "oye",
                  "mira", "hay", "son", "soy", "tengo", "tienes", "quiero", "puedo", "se", "al"}
 OBVIOUS_SOUNDS = re.compile(r"(ja|je|ji|ha|he)+|m+|h+m+|a+h+|o+h+|e+h+")  # laughs, hmm, ahh
+SESSIONS_DIR = "sessions"  # subtitles mode keeps each sentence's audio and results here for review
 USAGE_FILE = "usage.json"  # all-time total, kept between runs
 HEADER_ROWS = 3
 AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
@@ -582,6 +587,29 @@ def is_english(text):
     return english >= 2 and english > 2 * spanish
 
 
+class SessionLog:
+    """Keeps every sentence of a run for later review: sessions/<start time>/clips/0001.wav
+    plus one JSON line per sentence in log.jsonl (what was heard, shown, or skipped and why)."""
+
+    def __init__(self, meta):
+        self.dir = os.path.join(SESSIONS_DIR, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        os.makedirs(os.path.join(self.dir, "clips"))
+        with open(os.path.join(self.dir, "meta.json"), "w") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+        self.log = open(os.path.join(self.dir, "log.jsonl"), "a", encoding="utf-8")
+        self.count = 0
+        self.lock = threading.Lock()
+
+    def add(self, audio, record):
+        with self.lock:
+            self.count += 1
+            clip = f"clips/{self.count:04d}.wav"
+            with open(os.path.join(self.dir, clip), "wb") as f:
+                f.write(to_wav(audio, API_RATE))
+            self.log.write(json.dumps({"clip": clip, **record}, ensure_ascii=False) + "\n")
+            self.log.flush()
+
+
 def spanish_only(text):
     """Drop words written with letters Spanish doesn't use (speech-to-text sometimes turns
     noise into Hindi, Yoruba, Japanese, ...). Returns "" if the line is mostly such words."""
@@ -604,6 +632,11 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.header.price = SUB_STT_PRICE
         self.sentences = queue.Queue()
         self.history = collections.deque(maxlen=CONTEXT_LINES)
+        self.session = None
+        if not args.no_save:
+            self.session = SessionLog({"stt_model": SUB_STT_MODEL, "translate_model": SUB_TRANSLATE_MODEL,
+                                       "stt_hint": STT_HINT, "args": vars(args)})
+            say(f"  (saving each sentence for review in {self.session.dir}/)")
 
     def connect(self):
         # No live connection in this mode; just fail fast if the API key or model is wrong.
@@ -618,14 +651,25 @@ class SubtitleInterpreter(RealtimeInterpreter):
         while True:
             chunk = self.chunks.get()
             loud = np.sqrt(np.mean(chunk ** 2)) > SPEECH_RMS
+            talking = self.speakers.talking_now() if self.speakers else set()
             if not current:
                 if not loud:
                     pre_roll.append(chunk)
                     self.header.set_status("○ Paused: no one talking (nothing sent)")
                     continue
-                current, loud_sec, quiet_sec = list(pre_roll), 0.0, 0.0
+                current, loud_sec, quiet_sec, owner = list(pre_roll), 0.0, 0.0, None
                 started = time.time() - len(pre_roll) * CHUNK_SEC
                 self.header.set_status("● Listening")
+            elif owner and talking and owner not in talking:
+                # Whoever started this sentence stopped and someone else is talking: cut here,
+                # so two people's words don't end up in one line.
+                if loud_sec >= MIN_SPEECH_SEC:
+                    self.sentences.put((np.concatenate(current), started, time.time() - CHUNK_SEC))
+                    current, loud_sec, quiet_sec = [], 0.0, 0.0
+                    started = time.time() - CHUNK_SEC
+                owner = None
+            if owner is None and len(talking) == 1:
+                owner = next(iter(talking))
             current.append(chunk)
             if loud:
                 loud_sec, quiet_sec = loud_sec + CHUNK_SEC, 0.0
@@ -646,30 +690,57 @@ class SubtitleInterpreter(RealtimeInterpreter):
                 say(f"  [error] {type(e).__name__}: {e}")
 
     def handle(self, audio, started, ended):
+        record = {"time": datetime.fromtimestamp(started).strftime("%H:%M:%S"),
+                  "seconds": round(len(audio) / API_RATE, 1)}
+        begun = time.time()
+        try:
+            self.translate_sentence(audio, started, ended, record)
+        except openai.OpenAIError as e:
+            record["error"] = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            record["process_sec"] = round(time.time() - begun, 1)
+            if self.session:
+                self.session.add(audio, record)
+
+    def translate_sentence(self, audio, started, ended, record):
         self.header.add(len(audio) / API_RATE)
-        spanish = self.client.audio.transcriptions.create(
-            model=SUB_STT_MODEL, language="es",
+        names = self.speakers.channel_names() if self.speakers else []
+        hint = STT_HINT + (" Nombres: " + ", ".join(names) + "." if names else "")
+        record["hint_names"] = names
+        # Who said what helps the translator follow replies like "yo tampoco" (me neither).
+        speaker = self.speakers.who(started, ended) if self.speakers else None
+        record["speaker"] = speaker
+        heard = self.client.audio.transcriptions.create(
+            model=SUB_STT_MODEL, language="es", prompt=hint,
             file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"),
         ).text.strip()
-        spanish = spanish_only(spanish)
-        if not spanish or is_obvious(spanish) or is_english(spanish):
+        spanish = spanish_only(heard)
+        record.update(heard=heard, spanish=spanish)
+        skip = ("noise" if not spanish else "obvious" if is_obvious(spanish)
+                else "english" if is_english(spanish) else None)
+        if skip:
+            record["skipped"] = skip
             return  # noise, or clear without a subtitle: don't show it or pay to translate it
-        context = "\n".join(f"- {es} => {en}" for es, en in self.history) or "(none)"
+        context = "\n".join(f"- {who or 'Someone'}: {es} => {en}"
+                            for who, es, en in self.history) or "(none)"
+        by = f" (said by {speaker})" if speaker else ""
         response = self.client.chat.completions.create(
             model=SUB_TRANSLATE_MODEL,
             reasoning_effort="none",
             messages=[{"role": "system", "content": SYSTEM_PROMPT},
                       {"role": "user", "content": f"Recent conversation:\n{context}\n\n"
-                                                  f"New line to translate:\n{spanish}"}],
+                                                  f"New line to translate{by}:\n{spanish}"}],
         )
         price_in, price_out = SUB_TOKEN_PRICES
         self.header.add_cost(response.usage.prompt_tokens * price_in
                              + response.usage.completion_tokens * price_out)
         english = (response.choices[0].message.content or "").strip()
+        record["english"] = english
         if not english or english == "[skip]" or plain_words(english) == plain_words(spanish):
+            record["skipped"] = "translator" if english == "[skip]" else "unchanged"
             return  # nothing to translate, or it was already English (or just a name)
-        self.history.append((spanish, english))
-        speaker = self.speakers.who(started, ended) if self.speakers else None
+        self.history.append((speaker, spanish, english))
         self.transcript.print_line(spanish, english, speaker)
         if self.subtitles:
             self.subtitles.show_line(english, speaker)
@@ -694,6 +765,8 @@ def main():
                    help="speech: speak the English (default); subtitles: show the English in a "
                         "floating window you can drag anywhere, no English audio, ~4x cheaper "
                         "but appears after each sentence; both: speak and show")
+    p.add_argument("--no-save", action="store_true",
+                   help=f"subtitles mode: don't keep each sentence's audio and results in {SESSIONS_DIR}/")
     p.add_argument("--subtitle-size", type=int, default=26, help="subtitle font size (default: 26)")
     args = p.parse_args()
     if args.original_volume is None:

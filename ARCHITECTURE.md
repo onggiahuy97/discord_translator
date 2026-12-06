@@ -38,8 +38,8 @@ flowchart TB
     rtout --> play["Play English,<br/>Spanish quieter"]
     rtout -->|"both only"| sub1["Subtitle, word by word"]
 
-    gate -->|"yes, --mode subtitles"| cut["Collect a sentence<br/>(ends after 0.6 s pause)"]
-    cut --> stt["gpt-4o-transcribe<br/>→ Spanish text"]
+    gate -->|"yes, --mode subtitles"| cut["Collect a sentence<br/>(ends after 0.6 s pause<br/>or when the speaker changes)"]
+    cut --> stt["gpt-4o-transcribe + hint list<br/>(names, game words, slang)<br/>→ Spanish text"]
     stt --> filt{"Spanish, not English,<br/>not just sí / no / okay / jaja?"}
     filt -->|"no"| drop["Drop it"]
     filt -->|"yes"| tr["gpt-5.4-mini<br/>→ English text"]
@@ -99,14 +99,15 @@ sequenceDiagram
 
     D-->>DS: SPEAKING_START / STOP (user id, time)
     Note over DS: keeps who talked when<br/>(last 2 minutes)
+    DS-->>Send: who is talking now (cut when the speaker changes)
     Send->>Work: sentence audio + start/end time
-    Work->>STT: sentence WAV
+    Work->>STT: sentence WAV + hint (channel names, game words, slang)
     STT-->>Work: Spanish text
     Note over Work: drop if not Spanish-looking, already English,<br/>or only "sí / no / okay / jaja"
-    Work->>LLM: Spanish + last 8 lines for context
-    LLM-->>Work: English (or [skip]; dropped if unchanged)
     Work->>DS: who(start, end)?
     DS-->>Work: "Makarov"
+    Work->>LLM: Spanish + speaker + last 8 lines ("Nini: ... => ...")
+    LLM-->>Work: English (or [skip]; dropped if unchanged)
     Work->>UI: Makarov / ES / EN
 ```
 
@@ -188,4 +189,5 @@ flowchart LR
 | `usage.json` | Cost so far, per day and all time (for the header and the daily limit) |
 | `transcript.txt` | Every translated line, appended |
 | `discord_token.json` | Saved Discord login (not in git) |
+| `sessions/<date_time>/` | Subtitles mode: each sentence's audio (`clips/`), results and skip reasons (`log.jsonl`), and settings (`meta.json`), for reviewing accuracy (not in git) |
 | `subtitles.json` | Where you last dragged the subtitle window (not in git) |
