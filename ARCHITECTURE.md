@@ -59,8 +59,10 @@ flowchart TB
     rtout -->|"both only"| sub1["Subtitle, word by word"]
 
     gate -->|"yes, --mode subtitles"| cut["Collect a sentence<br/>(ends after 0.6 s pause<br/>or when the speaker changes)"]
-    cut --> stt["gpt-4o-transcribe + hint list<br/>(names, game words, slang)<br/>→ Spanish text"]
-    stt --> filt{"Spanish, not English,<br/>not just sí / no / okay / jaja?"}
+    cut --> quiet{"Loud enough<br/>to be speech? [1]"}
+    quiet -->|"no"| drop
+    quiet -->|"yes"| stt["gpt-4o-transcribe + hint list [3]<br/>(names, game words, slang [4])<br/>→ Spanish text"]
+    stt --> filt{"Spanish, not English, not a hint copy [2],<br/>not just sí / no / okay / jaja?"}
     filt -->|"no"| drop["Drop it"]
     filt -->|"yes"| tr["gpt-5.4-mini<br/>→ English text"]
     tr --> name["Add speaker name<br/>(from Discord)"]
@@ -124,7 +126,7 @@ sequenceDiagram
     Send->>Work: sentence audio + start/end time
     Work->>STT: sentence WAV + hint (channel names, game words, slang)
     STT-->>Work: Spanish text
-    Note over Work: drop if not Spanish-looking, already English,<br/>or only "sí / no / okay / jaja"
+    Note over Work: before sending: drop if too quiet [1]<br/>after: drop if not Spanish-looking, already English,<br/>a copy of the hint [2], or only "sí / no / okay / jaja"
     Work->>DS: who(start, end)?
     DS-->>Work: "Makarov"
     Work->>LLM: Spanish + speaker + last 8 lines ("Nini: ... => ...")
@@ -132,6 +134,11 @@ sequenceDiagram
     Work->>UI: Makarov / ES / EN
     Work->>Log: clip WAV + heard / English / speaker / skip reason
 ```
+
+The `[1]`–`[4]` steps are switches you flip with number keys while it runs (`key_loop` reads
+single key presses; the terminal is put back to normal on exit). The hint helps on clear
+speech, but on quiet or unclear clips speech-to-text may echo hint words instead of hearing
+anything, so the quiet-clip and hint-copy filters catch those.
 
 Every sentence, shown or skipped, is saved by `SessionLog` in `sessions/<date_time>/`:
 `clips/0001.wav`… plus one line per sentence in `log.jsonl`, and the models and hint in

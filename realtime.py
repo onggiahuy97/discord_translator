@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import termios
 import threading
 import time
 import unicodedata
@@ -58,9 +59,19 @@ SUB_STT_PRICE = 0.006                             # per minute of audio sent
 SUB_TOKEN_PRICES = (0.75 / 1e6, 4.50 / 1e6)       # gpt-5.4-mini, per input / output token
 SENTENCE_END_SEC = 0.6   # this much quiet ends a sentence
 # Tells speech-to-text what to expect; names in your voice channel are added to it.
-STT_HINT = ("Amigos mexicanos platicando en Discord mientras juegan World of Warcraft. "
-            "Palabras: güey, wey, no mames, chido, pinche, cabrón, órale, neta, chale, ahorita, "
-            "tanque, healer, dps, raid, mazmorra, boss, pull, wipe, loot, mítica, nivel.")
+# On quiet clips speech-to-text may "hear" these words instead, so the two filters below exist.
+STT_CONTEXT = "Amigos mexicanos platicando en Discord mientras juegan World of Warcraft."
+GAME_WORDS = ["tanque", "healer", "dps", "raid", "mazmorra", "boss", "pull", "wipe", "loot",
+              "mítica", "nivel"]
+SLANG_WORDS = ["güey", "wey", "no mames", "chido", "pinche", "cabrón", "órale", "neta", "chale",
+               "ahorita"]
+QUIET_PEAK_DB = -35  # quiet-clip filter: skip clips whose loudest 0.2 s is quieter than this
+# Switches you can flip with number keys while subtitles mode runs: key -> (setting, label).
+SWITCHES = {"1": ("quiet_filter", "quiet-clip filter"), "2": ("hint_copy_filter", "hint-copy filter"),
+            "3": ("hint", "hint"), "4": ("slang_in_hint", "slang in hint")}
+# The hint starts off: on quiet clips it makes speech-to-text invent lines nobody said.
+DEFAULT_SETTINGS = {"quiet_filter": True, "hint_copy_filter": True, "hint": False,
+                    "slang_in_hint": False}
 MAX_SENTENCE_SEC = 12.0  # cut long monologues so subtitles keep up
 MIN_SPEECH_SEC = 0.4     # ignore blips shorter than this
 SPANISH_LETTERS = set("abcdefghijklmnopqrstuvwxyzáéíóúüñ")
@@ -86,6 +97,12 @@ HEADER_ROWS = 3
 AWAY_WARNING_SEC = 120     # warn this long before stopping for inactivity
 
 screen_lock = threading.Lock()  # header and transcript both write to the terminal
+saved_terminal = None  # terminal settings to put back on exit, when reading single key presses
+
+
+def restore_terminal():
+    if saved_terminal is not None:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved_terminal)
 
 
 def say(text):
@@ -146,6 +163,7 @@ class UsageHeader:
         self.devices = ""
         self.status = "Starting…"
         self.warning = ""  # shown instead of the status when set
+        self.extra = None  # optional function giving one more header line (subtitles-mode keys)
         try:
             with open(USAGE_FILE) as f:
                 saved = json.load(f)
@@ -189,7 +207,8 @@ class UsageHeader:
         if self.tty:
             rows = shutil.get_terminal_size().lines
             # Clear the screen and let only the rows below the header scroll.
-            sys.stdout.write(f"\x1b[2J\x1b[{HEADER_ROWS + 1};{rows}r\x1b[{HEADER_ROWS + 1};1H")
+            top = HEADER_ROWS + (1 if self.extra else 0)
+            sys.stdout.write(f"\x1b[2J\x1b[{top + 1};{rows}r\x1b[{top + 1};1H")
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
@@ -209,6 +228,7 @@ class UsageHeader:
         lines = [
             "\x1b[7m" + top[:cols].ljust(cols) + "\x1b[0m",  # inverted colors
             f" {self.warning or self.status}   ·   {self.devices}   ·   Ctrl+C to stop"[:cols],
+        ] + ([f" {self.extra()}"[:cols]] if self.extra else []) + [
             "─" * cols,
         ]
         out = "\x1b7"  # save cursor position
@@ -531,6 +551,7 @@ class RealtimeInterpreter:
                               "translator stopped. It resets at midnight.")
 
     def shutdown(self, reason):
+        restore_terminal()
         self.header.stop()
         say(f"Stopped: {reason}")
         if self.speakers:
@@ -559,6 +580,7 @@ class RealtimeInterpreter:
                     time.sleep(1)
         except KeyboardInterrupt:
             pass
+        restore_terminal()
         self.header.stop()
         say("Stopped.")
         if self.speakers:
@@ -610,6 +632,16 @@ class SessionLog:
             self.log.flush()
 
 
+def copies_hint(text, hint_words):
+    """True when speech-to-text seems to have echoed the hint instead of hearing speech: every
+    word is a hint word (a lone "güey" or name), or 3+ hint words in a row (the list itself)."""
+    words = plain_words(text)
+    if " ".join(plain_words(STT_CONTEXT)[:3]) in " ".join(words):
+        return True  # "Amigos mexicanos platicando...": the hint's opening sentence
+    hits = [w in hint_words for w in words]
+    return bool(hits) and (all(hits) or any(all(hits[i:i + 3]) for i in range(len(hits) - 2)))
+
+
 def spanish_only(text):
     """Drop words written with letters Spanish doesn't use (speech-to-text sometimes turns
     noise into Hindi, Yoruba, Japanese, ...). Returns "" if the line is mostly such words."""
@@ -632,10 +664,14 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.header.price = SUB_STT_PRICE
         self.sentences = queue.Queue()
         self.history = collections.deque(maxlen=CONTEXT_LINES)
+        self.settings = dict(DEFAULT_SETTINGS)  # flipped with number keys while running
+        self.header.extra = self.switches_line
         self.session = None
         if not args.no_save:
             self.session = SessionLog({"stt_model": SUB_STT_MODEL, "translate_model": SUB_TRANSLATE_MODEL,
-                                       "stt_hint": STT_HINT, "args": vars(args)})
+                                       "stt_context": STT_CONTEXT, "game_words": GAME_WORDS,
+                                       "slang_words": SLANG_WORDS, "quiet_peak_db": QUIET_PEAK_DB,
+                                       "args": vars(args)})
             say(f"  (saving each sentence for review in {self.session.dir}/)")
 
     def connect(self):
@@ -643,9 +679,30 @@ class SubtitleInterpreter(RealtimeInterpreter):
         self.client.models.retrieve(SUB_TRANSLATE_MODEL)
         return None
 
+    def switches_line(self):
+        return "Keys: " + "   ".join(f"[{key}] {label} {'ON' if self.settings[name] else 'OFF'}"
+                                     for key, (name, label) in SWITCHES.items())
+
+    def key_loop(self):
+        """Flip a switch when its number key is pressed (no Enter needed)."""
+        global saved_terminal
+        if not sys.stdin.isatty():
+            return
+        saved_terminal = termios.tcgetattr(sys.stdin)
+        keys = termios.tcgetattr(sys.stdin)
+        keys[3] &= ~(termios.ICANON | termios.ECHO)  # one key at a time, not shown; Ctrl+C still works
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, keys)
+        while True:
+            key = sys.stdin.read(1)
+            if key in SWITCHES:
+                name, label = SWITCHES[key]
+                self.settings[name] = not self.settings[name]
+                say(f"  ({label} {'ON' if self.settings[name] else 'OFF'})")
+
     def send_loop(self):
         """Cut the audio into sentences at pauses; nothing is sent while no one talks."""
         threading.Thread(target=self.work_loop, daemon=True).start()
+        threading.Thread(target=self.key_loop, daemon=True).start()
         pre_roll = collections.deque(maxlen=int(PRE_ROLL_SEC / CHUNK_SEC))
         current, loud_sec, quiet_sec = [], 0.0, 0.0
         while True:
@@ -704,20 +761,37 @@ class SubtitleInterpreter(RealtimeInterpreter):
                 self.session.add(audio, record)
 
     def translate_sentence(self, audio, started, ended, record):
-        self.header.add(len(audio) / API_RATE)
-        names = self.speakers.channel_names() if self.speakers else []
-        hint = STT_HINT + (" Nombres: " + ", ".join(names) + "." if names else "")
-        record["hint_names"] = names
+        settings = dict(self.settings)
+        chunks = audio[: len(audio) // 4800 * 4800].reshape(-1, 4800)  # 0.2 s pieces
+        peak_db = 20 * np.log10(max(np.sqrt((chunks ** 2).mean(axis=1)).max(initial=0), 1e-7))
         # Who said what helps the translator follow replies like "yo tampoco" (me neither).
         speaker = self.speakers.who(started, ended) if self.speakers else None
-        record["speaker"] = speaker
+        record.update(settings=settings, peak_db=round(peak_db, 1), speaker=speaker)
+        if settings["quiet_filter"] and peak_db < QUIET_PEAK_DB:
+            record["skipped"] = "quiet"
+            return  # too quiet to be real speech: don't even send it
+        self.header.add(len(audio) / API_RATE)
+
+        names = self.speakers.channel_names() if self.speakers else []
+        hint_words, extra = set(), {}
+        if settings["hint"]:
+            words = GAME_WORDS + (SLANG_WORDS if settings["slang_in_hint"] else [])
+            hint = f"{STT_CONTEXT} Palabras: {', '.join(words)}."
+            if names:
+                hint += f" Nombres: {', '.join(names)}."
+            hint_words = {w for w in plain_words(" ".join(words + names))
+                          if len(w) >= 3 and w not in SPANISH_WORDS}  # not "de" from a name
+            extra = {"prompt": hint}
+            record["hint_names"] = names
         heard = self.client.audio.transcriptions.create(
-            model=SUB_STT_MODEL, language="es", prompt=hint,
-            file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"),
+            model=SUB_STT_MODEL, language="es",
+            file=("sentence.wav", to_wav(audio, API_RATE), "audio/wav"), **extra,
         ).text.strip()
         spanish = spanish_only(heard)
         record.update(heard=heard, spanish=spanish)
-        skip = ("noise" if not spanish else "obvious" if is_obvious(spanish)
+        skip = ("noise" if not spanish
+                else "hint-copy" if settings["hint_copy_filter"] and copies_hint(spanish, hint_words)
+                else "obvious" if is_obvious(spanish)
                 else "english" if is_english(spanish) else None)
         if skip:
             record["skipped"] = skip

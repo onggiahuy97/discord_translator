@@ -90,9 +90,21 @@ uv run realtime.py --mode subtitles
   heard, the English, or why it was skipped). About 170 MB per hour of talking; delete old
   folders whenever you like, or run with `--no-save`. These are recordings of your friends,
   so keep them to yourself.
-- **Accuracy helpers:** speech-to-text gets a hint list of the names in your voice channel,
-  game words and Mexican slang (edit `STT_HINT` in `realtime.py` for your group), and the
+- **Accuracy helpers:** speech-to-text can get a hint list (off by default, key `3`) of the
+  names in your voice channel and game words (edit `GAME_WORDS` / `SLANG_WORDS` in `realtime.py` for your group), and the
   translator sees who said each recent line, so replies like "yo tampoco" come out right.
+- **Switches while it runs:** press a number key in the terminal (no Enter) to turn these on
+  or off; the header shows their state, and each saved sentence records it:
+
+  | Key | Switch | Default | What it does |
+  |---|---|---|---|
+  | `1` | quiet-clip filter | ON | skips clips too quiet to be speech (loudest part under −35 dB), before paying for them |
+  | `2` | hint-copy filter | ON | drops text that just repeats the hint: a lone name or game word, or the hint list itself |
+  | `3` | hint | OFF | sends the hint list to speech-to-text at all |
+  | `4` | slang in hint | OFF | adds güey, no mames, cabrón… to the hint |
+
+  Why: on quiet or unclear clips, speech-to-text sometimes "hears" the hint words instead and
+  invents believable lines ("Ahorita en el raid necesitamos un tanque…") that nobody said.
 - Keep Discord's **Output Volume at 100%** (User Settings → Voice & Video), so soft speakers
   are loud enough to be picked up. Turn your Mac's volume down instead if it's too loud.
 
