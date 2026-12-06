@@ -12,15 +12,35 @@ so they're never translated.
 
 ```mermaid
 flowchart LR
-    friends(["Friends in the<br/>voice channel"]) --> discord["Discord app<br/>Output Device = BlackHole"]
+    friends(["Friends in the<br/>voice channel"]) --> discord["Discord app<br/>Output Device = BlackHole<br/>(set by the app)"]
     discord --> bh[["BlackHole 2ch<br/>(virtual cable)"]]
     bh --> app["realtime.py"]
     app <-->|"audio out,<br/>text / English audio back"| openai[("OpenAI API")]
     app -->|"Spanish + English voice"| phones(["🎧 Your headphones"])
     app -->|"English text"| window["Subtitle window<br/>(on top of the game)"]
     app -->|"text"| term["Terminal +<br/>transcript.txt"]
+    app -->|"audio clips + results"| sessions[("sessions/<br/>for review")]
     game["WoW, browser, ...<br/>(System Default output)"] --> phones
     discord -.->|"who is speaking<br/>(local RPC socket)"| app
+    app -.->|"set output to BlackHole,<br/>back to Default on quit"| discord
+```
+
+## Start to stop
+
+What happens over one run, including when Discord's output is switched and set back:
+
+```mermaid
+flowchart TB
+    start(["uv run realtime.py --mode ..."]) --> limit{"Today's $ limit<br/>already used?"}
+    limit -->|"yes"| refuse["Refuse to start"]
+    limit -->|"no"| devices["Open BlackHole + headphones<br/>check the OpenAI key"]
+    devices -->|"fails"| fail["Exit with the reason<br/>(Discord untouched)"]
+    devices -->|"ok"| link["Connect to Discord (~20 s)<br/>output → BlackHole<br/>learn channel names"]
+    link --> loop["Run: listen, translate,<br/>show subtitles, save session"]
+    loop -->|"Discord jumps to new headphones"| fix["Move output back to BlackHole"] --> loop
+    loop -->|"Ctrl+C"| stop
+    loop -->|"20 min no keyboard/mouse<br/>or $2/day reached"| stop
+    stop["Stop: save usage.json<br/>Discord output → Default<br/>(macOS notification for safety stops)"] --> done(["Exit"])
 ```
 
 ## 2. The three modes
@@ -96,6 +116,7 @@ sequenceDiagram
     participant DS as DiscordSpeakers
     participant D as Discord app (RPC socket)
     participant UI as Terminal + subtitle window
+    participant Log as sessions/ (SessionLog)
 
     D-->>DS: SPEAKING_START / STOP (user id, time)
     Note over DS: keeps who talked when<br/>(last 2 minutes)
@@ -109,7 +130,13 @@ sequenceDiagram
     Work->>LLM: Spanish + speaker + last 8 lines ("Nini: ... => ...")
     LLM-->>Work: English (or [skip]; dropped if unchanged)
     Work->>UI: Makarov / ES / EN
+    Work->>Log: clip WAV + heard / English / speaker / skip reason
 ```
+
+Every sentence, shown or skipped, is saved by `SessionLog` in `sessions/<date_time>/`:
+`clips/0001.wav`… plus one line per sentence in `log.jsonl`, and the models and hint in
+`meta.json`. That's what a later accuracy review works from: re-run the same clips through
+other models or hints and compare.
 
 The subtitle window doesn't show each line the instant it arrives: finished lines go into a
 queue, and each one stays up for its reading time (length ÷ 15 characters per second, at least

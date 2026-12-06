@@ -4,6 +4,8 @@ Listens to Discord on your Mac and speaks an English translation in your headpho
 with the original Spanish playing quietly underneath. Text also prints in the terminal
 and is appended to `transcript.txt`.
 
+How it all fits together, with diagrams: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Pipeline: Discord → BlackHole (virtual audio cable) → OpenAI speech-to-text →
 OpenAI translation (gpt-5.5) → OpenAI text-to-speech → your headphones.
 
